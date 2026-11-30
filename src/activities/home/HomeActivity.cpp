@@ -35,6 +35,7 @@
 #include "RecentBookProgress.h"
 #include "RecentBooksStore.h"
 #include "SavedItemsHomeActivity.h"
+#include "activities/review/ReviewActivity.h"
 #include "components/UITheme.h"
 #include "components/themes/dashboard/DashboardTheme.h"
 #include "components/themes/lyra/LyraCarouselTheme.h"
@@ -58,6 +59,7 @@ enum class HomeMenuAction {
   ContinueReading,
   Library,
   Plugins,
+  Review,
   ReadingStats,
   Bookmarks,
   FileTransfer,
@@ -71,7 +73,7 @@ struct HomeMenuEntry {
 };
 
 struct HomeMenuEntries {
-  static constexpr int kCapacity = 8;
+  static constexpr int kCapacity = 9;  // +1 for Review
   std::array<HomeMenuEntry, kCapacity> entries{};
   int count = 0;
 
@@ -226,6 +228,18 @@ bool ensureReusableCoverPath(RecentBook& book) {
   return true;
 }
 
+// Set in HomeActivity::onEnter so the menu builders never touch the SD card.
+bool hasReviewDeck = false;
+
+void openReview(Activity& home, GfxRenderer& renderer, MappedInputManager& mappedInput) {
+  auto review = makeUniqueNoThrow<ReviewActivity>(renderer, mappedInput);
+  if (!review) {
+    LOG_ERR("HOME", "OOM: review activity (%u bytes)", static_cast<unsigned>(sizeof(ReviewActivity)));
+    return;
+  }
+  home.startActivityForResult(std::move(review), [](const ActivityResult&) {});
+}
+
 const char* savedItemsLabel(bool hasBookmarks, bool hasClippings) {
   if (hasBookmarks && hasClippings) return tr(STR_BOOKMARKS_AND_CLIPPINGS);
   if (hasClippings) return tr(STR_CLIPPINGS);
@@ -239,6 +253,9 @@ void appendHomeMenuItems(HomeMenuEntries& items, bool hasPlugins, bool hasReadin
 
   if (hasPlugins) {
     items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
+  }
+  if (hasReviewDeck) {
+    items.push({tr(STR_REVIEW), Recent, HomeMenuAction::Review});
   }
   if (hasReadingStats) {
     items.push({tr(STR_READING_STATS), Chart, HomeMenuAction::ReadingStats});
@@ -267,6 +284,9 @@ HomeMenuEntries buildMinimalMenuItems(bool hasPlugins, bool hasReadingStats, boo
 
   if (hasPlugins) {
     items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
+  }
+  if (hasReviewDeck) {
+    items.push({tr(STR_REVIEW), Recent, HomeMenuAction::Review});
   }
   if (hasBookmarks || hasClippings) {
     items.push({savedItemsLabel(hasBookmarks, hasClippings), BookmarkIcon, HomeMenuAction::Bookmarks});
@@ -515,6 +535,7 @@ int HomeActivity::getMenuItemCount() const {
     count++;  // Continue Reading menu item
   }
   if (hasPlugins) count++;
+  if (hasReviewDeck) count++;
   if (hasReadingStats) {
     count++;
   }
@@ -792,6 +813,7 @@ void HomeActivity::onEnter() {
   Activity::onEnter();
 
   hasPlugins = SETTINGS.pluginsEnabled != 0;
+  hasReviewDeck = Storage.exists(ReviewActivity::DUE_PATH);
   if (UITheme::hasCoverGridHome()) {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "Cannot allocate cover grid UI; using standard Home");
@@ -1461,6 +1483,9 @@ void HomeActivity::loop() {
           case HomeMenuAction::Plugins:
             onPluginsOpen();
             break;
+          case HomeMenuAction::Review:
+            openReview(*this, renderer, mappedInput);
+            break;
           case HomeMenuAction::ReadingStats:
             onReadingStatsOpen();
             break;
@@ -1704,6 +1729,9 @@ void HomeActivity::loop() {
         break;
       case HomeMenuAction::Plugins:
         onPluginsOpen();
+        break;
+      case HomeMenuAction::Review:
+        openReview(*this, renderer, mappedInput);
         break;
       case HomeMenuAction::ReadingStats:
         onReadingStatsOpen();

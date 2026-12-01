@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Syncs the X4 once per plug-in (tools/x4_autosync.py). Install:
+     cp tools/com.michael.x4-sync.plist ~/Library/LaunchAgents/ &&
+     launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.michael.x4-sync.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.michael.x4-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/michaelmenzi/.pyenv/versions/3.12.13/bin/python3</string>
+    <string>/Users/michaelmenzi/local-ai-stack/projects/x4-firmware/tools/x4_autosync.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/michaelmenzi/local-ai-stack/projects/x4-firmware/tools</string>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/michaelmenzi/Library/Logs/x4-sync.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/michaelmenzi/Library/Logs/x4-sync.log</string>
+</dict>
+</plist>

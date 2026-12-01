@@ -2,8 +2,9 @@
 """x4 sync (WP3): grades -> Lingua, Lingua due cards -> X4, then lookups (WP1).
 
 Grades are never deleted from the device before Lingua has accepted them.
-Reader must be in File Transfer > Join a Network; address from X4_HOST.
-Standard library only.
+Wi-Fi (default): reader in File Transfer > Join a Network; address from X4_HOST.
+USB: `x4_sync.py --usb [PORT]` with the reader plugged in on its Home screen
+(needs pyserial; grades + cards only). Otherwise standard library only.
 """
 
 import json
@@ -23,16 +24,22 @@ from x4_lookups import escape, request
 # through /api/sync. A card id carries everything a grade event needs:
 # "<item_id>-<r|p>-<reps>". reps is Lingua's expected_reps guard, so replaying
 # a grade (or grading a card the phone already graded) comes back stale
-# instead of counting twice.
+# instead of counting twice. A new word is "<item_id>-n-0": showing it on the
+# X4 introduces it (a "seen" event, like the phone's present card), whatever
+# button was pressed.
 
 REPASO_URL = os.environ.get("REPASO_URL", "http://127.0.0.1:8379")
 SKILL_CODES = {"recognize": "r", "produce": "p"}
+NEW_CODE = "n"
+POOL_DAYS = 4           # /api/pool's maximum: 12 cards a day incl. 3 new, ~45 in all
 GRADE_NAMES = {"good": "got_it", "again": "nope"}
 SYNC_BATCH = 500        # lingua_core.api.SYNC_MAX_EVENTS
 MAX_LINE_BYTES = 1000   # firmware ReviewTsv kMaxLineBytes is 1024; longer lines are skipped
 
 
 def card_id(card: dict) -> str:
+    if card["type"] == "present":
+        return f"{card['item_id']}-{NEW_CODE}-0"
     return f"{card['item_id']}-{SKILL_CODES[card['skill']]}-{card['reps']}"
 
 
@@ -44,8 +51,10 @@ def grade_event(line: str, now: float) -> dict | None:
     stamp, cid, grade = parts
     try:
         item, code, reps = cid.split("-")
-        skill = {v: k for k, v in SKILL_CODES.items()}[code]
         t = int(stamp) or now   # no RTC on the X4: 0 means "graded before this sync"
+        if code == NEW_CODE:
+            return {"op": "seen", "item_id": int(item), "at": datetime.fromtimestamp(t).isoformat()}
+        skill = {v: k for k, v in SKILL_CODES.items()}[code]
         return {"op": "grade", "item_id": int(item), "skill": skill, "reps": int(reps),
                 "grade": GRADE_NAMES[grade], "at": datetime.fromtimestamp(t).isoformat()}
     except (ValueError, KeyError, OverflowError, OSError):
@@ -82,20 +91,22 @@ def lingua_import_grades(text: str) -> int:
 def _front_back(card: dict) -> tuple[str, str] | None:
     if card["type"] == "produce":     # gloss (or cloze sentence) → the Spanish
         return card["gloss"], card["display"]
-    if card["type"] in ("recognize", "listen"):
+    if card["type"] in ("recognize", "listen", "present"):
         return card["display"], card.get("answer_gloss") or card.get("gloss") or ""
-    return None   # present (new word) and anything else stays on the phone
+    return None   # choice, minimal_pair, retell: they need the phone
 
 
 def lingua_due_cards() -> list[dict]:
-    """Repaso's reviews due today, in session order: dicts with card_id, front, back, hint.
-    New words are left out on purpose: introducing one needs a "seen" step first."""
-    raw = request(REPASO_URL, "GET", "/api/pool", query={"days": 1})
+    """Repaso's offline pool for POOL_DAYS days, in pool order (reviews, most
+    overdue first, then new words): dicts with card_id, front, back, hint.
+    The X4 has no clock, so cards meant for a later day are simply further
+    down the deck; reviewing one early is an early review, which FSRS handles."""
+    raw = request(REPASO_URL, "GET", "/api/pool", query={"days": POOL_DAYS})
     if raw is None:
         raise OSError("Repaso has no /api/pool (404)")
     cards = []
     for c in json.loads(raw)["cards"]:
-        fb = _front_back(c) if c.get("day") == 0 and c.get("skill") in SKILL_CODES else None
+        fb = _front_back(c) if c.get("type") == "present" or c.get("skill") in SKILL_CODES else None
         if fb is None:
             continue
         front, back = fb
@@ -151,7 +162,48 @@ def run(base_url: str, data_dir: pathlib.Path) -> tuple[int, int, int]:
     return grades_imported, len(cards), lookups
 
 
+def run_usb(dev, data_dir: pathlib.Path = x4_lookups.DEFAULT_DATA_DIR) -> tuple[int, int]:
+    """Same order as run(), over USB serial (dev: x4_usb.X4Usb). No lookups:
+    /.crosspoint is a protected path over USB, so those stay on the Wi-Fi sync."""
+    grades_imported = 0
+    grades = dev.read("/review/grades.tsv")
+    if grades is not None:
+        # keep a copy on the Mac first: the device copy goes once Repaso has it
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / time.strftime("grades-%Y%m%d-%H%M%S.tsv")).write_bytes(grades)
+        grades_imported = lingua_import_grades(grades.decode("utf-8", errors="replace"))
+        dev.remove("/review/grades.tsv")
+
+    cards = lingua_due_cards()
+    dev.remove("/review/due.tsv")
+    dev.remove("/review/state.bin")
+    if cards:   # no cards = no due.tsv, which Review shows as "no deck"
+        dev.mkdir("/review")
+        dev.write("/review/due.tsv", due_tsv(cards))
+    return grades_imported, len(cards)
+
+
+def main_usb(port: str | None) -> int:
+    import x4_usb
+    try:
+        dev = x4_usb.X4Usb(port)
+        try:
+            g, c = run_usb(dev)
+        finally:
+            dev.close()
+    except (urllib.error.URLError, OSError) as e:
+        print(f"x4 sync (usb): failed ({e}); grades.tsv stays on the device until Repaso has it.",
+              file=sys.stderr)
+        return 1
+    print(f"grades imported: {g} · cards pushed: {c} · lookups: Wi-Fi sync only")
+    return 0
+
+
 def main() -> int:
+    if "--usb" in sys.argv:
+        i = sys.argv.index("--usb")
+        port = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+        return main_usb(port)
     try:
         g, c, n = run(x4_lookups.base_url_from_env(), x4_lookups.DEFAULT_DATA_DIR)
     except NotImplementedError as e:

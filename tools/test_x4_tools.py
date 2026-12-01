@@ -11,9 +11,9 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
-import threading
 import unittest
 from unittest import mock
+import urllib.error
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -22,8 +22,18 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+def setUpModule():
+    for patcher in (
+        mock.patch("socket.socket", side_effect=AssertionError("Network forbidden")),
+        mock.patch("socket.create_connection", side_effect=AssertionError("Network forbidden")),
+        mock.patch.dict(sys.modules, {"serial": None}),
+    ):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 class FakeCrossInk:
-    """A device whose files survive even when its HTTP listener is stopped."""
+    """An in-memory HTTP device whose files survive a simulated disconnect."""
 
     def __init__(self):
         self.files = {}
@@ -126,20 +136,33 @@ class FakeCrossInk:
                 else:
                     self.reply(404)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
-        self.base_url = "http://127.0.0.1:{}".format(self.server.server_port)
-        self.thread = threading.Thread(target=self.server.serve_forever,
-                                       kwargs={"poll_interval": 0.01}, daemon=True)
-        self.thread.start()
+        self.handler = Handler
+        self.base_url = "http://crossink.invalid"
         self.stopped = False
 
+    def urlopen(self, request, timeout=None):
+        if self.stopped:
+            raise urllib.error.URLError("device disconnected")
+        handler = self.handler.__new__(self.handler)
+        handler.path = request.full_url
+        handler.headers = email.parser.Parser().parsestr(
+            "\n".join(f"{key}: {value}" for key, value in request.header_items()))
+        handler.rfile = io.BytesIO(request.data or b"")
+        handler.headers["Content-Length"] = str(len(request.data or b""))
+        response = io.BytesIO()
+
+        def reply(status, body=b"", content_type="text/plain"):
+            if status >= 400:
+                raise urllib.error.HTTPError(request.full_url, status, "fake error", {}, None)
+            response.write(body)
+
+        handler.reply = reply
+        getattr(handler, "do_" + request.get_method())()
+        response.seek(0)
+        return response
+
     def stop(self):
-        if not self.stopped:
-            self.server.shutdown()
-            self.server.server_close()
-            self.thread.join(timeout=2)
-            self.stopped = True
+        self.stopped = True
 
     def book(self, folder, history=None, title="Test Book"):
         prefix = "/.crosspoint/" + folder
@@ -158,6 +181,7 @@ class DeviceTest(unittest.TestCase):
         self.data_dir = Path(self.temp.name)
         self.device = FakeCrossInk()
         self.addCleanup(self.device.stop)
+        self.enterContext(mock.patch("urllib.request.urlopen", side_effect=self.device.urlopen))
 
     def rows(self):
         path = self.data_dir / "lookups.tsv"
@@ -416,7 +440,8 @@ class RepasoHookTests(unittest.TestCase):
             self.pool_card(item_id=46, type="listen", answer_gloss=None, hint=None, note=""),
         ])
         self.request.assert_called_once_with(
-            "https://repaso.invalid", "GET", "/api/pool", query={"days": 1})
+            "https://repaso.invalid", "GET", "/api/pool", query={"days": 4})
+        self.assertEqual(self.sync.POOL_DAYS, 4)
         self.assertEqual(cards, [
             {"card_id": "42-r-3", "front": "hola", "back": "greeting — an example", "hint": "saludo"},
             {"card_id": "43-p-3", "front": "hello", "back": "hola", "hint": ""},
@@ -425,29 +450,51 @@ class RepasoHookTests(unittest.TestCase):
             {"card_id": "46-r-3", "front": "hola", "back": "hello", "hint": ""},
         ])
 
-    def test_due_cards_filters_day_skill_and_type_preserving_order(self):
+    def test_due_cards_filters_skill_and_type_preserving_all_days_in_pool_order(self):
         rejected = [self.pool_card(**change) for change in (
-            {"day": 1}, {"day": -1}, {"day": None},
             {"skill": "listen"}, {"skill": "unknown"}, {"skill": None},
-            {"type": "present"}, {"type": "choice"},
+            {"type": "choice"}, {"type": "unknown"},
+            {"type": "presently", "skill": None},
         )]
-        for field in ("day", "skill"):
+        for card_type in ("recognize", "produce", "listen"):
             card = self.pool_card()
-            del card[field]
+            card["type"] = card_type
+            del card["skill"]
             rejected.append(card)
-        cards = self.due_cards([self.pool_card(item_id=7)] + rejected + [self.pool_card(item_id=2)])
-        self.assertEqual([card["card_id"] for card in cards], ["7-r-3", "2-r-3"])
+        kept = [self.pool_card(item_id=item, day=day)
+                for item, day in ((7, 3), (2, 0), (9, 1), (1, -1), (8, None))]
+        missing_day = self.pool_card(item_id=5)
+        del missing_day["day"]
+        cards = self.due_cards(kept[:2] + rejected + kept[2:] + [missing_day])
+        self.assertEqual([card["card_id"] for card in cards],
+                         [f"{item}-r-3" for item in (7, 2, 9, 1, 8, 5)])
+
+    def test_present_cards_ignore_skill_and_reps_and_map_front_back(self):
+        for skill in ("recognize", "produce", "unknown", None):
+            for answer in ("greeting", "", None):
+                with self.subTest(skill=skill, answer=answer):
+                    card = self.pool_card(type="present", skill=skill, reps=99, day=3,
+                                          answer_gloss=answer, note=" an example ", hint="saludo")
+                    self.assertEqual(self.sync.card_id(card), "42-n-0")
+                    self.assertEqual(self.due_cards([card]), [
+                        {"card_id": "42-n-0", "front": "hola",
+                         "back": (answer or "hello") + " — an example", "hint": "saludo"}])
+        card = {"item_id": 43, "type": "present", "display": "adiós", "gloss": "goodbye"}
+        self.assertEqual(self.due_cards([card]), [
+            {"card_id": "43-n-0", "front": "adiós", "back": "goodbye", "hint": ""}])
 
     def test_due_cards_note_limit_uses_encoded_bytes_and_includes_hint(self):
-        for prefix in ("", "界" * 20, "x" + "\t\n\\" * 20):
+        for card_type, prefix in ((card_type, prefix)
+                                  for card_type in ("recognize", "present")
+                                  for prefix in ("", "界" * 20, "x" + "\t\n\\" * 20)):
             for size in (999, 1000, 1001):
-                with self.subTest(prefix=prefix, size=size):
-                    expected = {"card_id": "42-r-3", "front": "hola",
+                with self.subTest(card_type=card_type, prefix=prefix, size=size):
+                    expected = {"card_id": "42-n-0" if card_type == "present" else "42-r-3", "front": "hola",
                                 "back": "hello — " + prefix, "hint": "a\thint"}
                     note = prefix + "x" * (size - len(self.sync.due_tsv([expected])))
                     expected["back"] = "hello — " + note
                     self.assertEqual(len(self.sync.due_tsv([expected])), size)
-                    cards = self.due_cards([self.pool_card(note=note, hint="a\thint")])
+                    cards = self.due_cards([self.pool_card(type=card_type, note=note, hint="a\thint")])
                     if size > 1000:
                         expected["back"] = "hello"
                     self.assertEqual(cards, [expected])
@@ -475,11 +522,31 @@ class RepasoHookTests(unittest.TestCase):
         lines = ("", "0\t42-r-3", "0\t42-r-3\tgood\textra", "0\t42-r-3\teasy",
                  "0\tes001\tgood", "0\t42-x-3\tgood", "bad\t42-r-3\tgood",
                  "1.5\t42-r-3\tgood", "0\titem-r-3\tgood", "0\t42-r-reps\tgood",
-                 "0\t42-r-1.5\tgood", "0\t42-r\tgood", "0\t42-r-3-extra\tgood")
+                 "0\t42-r-1.5\tgood", "0\t42-r\tgood", "0\t42-r-3-extra\tgood",
+                 "0\t42-n-0\teasy", "bad\t42-n-0\tgood", "0\titem-n-0\tgood")
         for line in lines:
             with self.subTest(line=line):
                 self.assertIsNone(self.sync.grade_event(line, self.NOW))
         self.request.assert_not_called()
+
+    def test_grade_event_new_cards_are_seen_regardless_of_grade_or_reps(self):
+        for word in ("good", "again"):
+            for reps in ("0", "99", "anything", "1.5", ""):
+                for stamp in (1700000000, 0):
+                    with self.subTest(word=word, reps=reps, stamp=stamp):
+                        self.assertEqual(self.sync.grade_event(f"{stamp}\t42-n-{reps}\t{word}", self.NOW),
+                                         {"op": "seen", "item_id": 42,
+                                          "at": datetime.fromtimestamp(stamp or self.NOW).isoformat()})
+        self.request.assert_not_called()
+
+    def test_import_posts_seen_events_for_both_buttons(self):
+        self.request.return_value = json.dumps({"results": [{}, {}]}).encode()
+        self.assertEqual(self.sync.lingua_import_grades(
+            "0\t42-n-0\tgood\n1700000000\t43-n-anything\tagain\n"), 2)
+        self.request.assert_called_once_with("https://repaso.invalid", "POST", "/api/sync", json_body={
+            "events": [{"op": "seen", "item_id": item,
+                        "at": datetime.fromtimestamp(stamp).isoformat()}
+                       for item, stamp in ((42, self.NOW), (43, 1700000000))]})
 
     def test_import_posts_events_skips_bad_lines_and_reports_results(self):
         self.request.return_value = json.dumps({"results": [

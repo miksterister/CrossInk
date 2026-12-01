@@ -64,11 +64,11 @@ bool parseDueLine(char* buf, size_t len, Card& out) {
   buf[len] = '\0';
 
   // Split on literal tabs; escaped tabs are "\t" so they never match here.
-  char* fields[4] = {};
-  size_t lengths[4] = {};
+  char* fields[5] = {};
+  size_t lengths[5] = {};
   int count = 0;
   size_t start = 0;
-  for (size_t i = 0; i <= len && count < 4; ++i) {
+  for (size_t i = 0; i <= len && count < 5; ++i) {
     if (i == len || buf[i] == '\t') {
       fields[count] = buf + start;
       lengths[count] = i - start;
@@ -88,7 +88,18 @@ bool parseDueLine(char* buf, size_t len, Card& out) {
   out.id = fields[0];
   out.front = fields[1];
   out.back = fields[2];
-  out.hint = count == 4 ? fields[3] : "";
+  out.hint = count >= 4 ? fields[3] : "";
+  out.due = 0;
+  if (count == 5 && lengths[4] > 0 && lengths[4] <= 10) {
+    uint64_t due = 0;
+    bool digits = true;
+    for (size_t i = 0; i < lengths[4]; ++i) {
+      const char c = fields[4][i];
+      digits = digits && c >= '0' && c <= '9';
+      due = due * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (digits && due <= UINT32_MAX) out.due = static_cast<uint32_t>(due);
+  }
   return true;
 }
 
@@ -102,6 +113,7 @@ size_t formatGradeLine(char* dst, size_t dstCap, uint32_t unixTime, const char* 
 
 LineReader::Result LineReader::next(Card& card) {
   for (;;) {
+    const uint32_t begin = offset;
     size_t len = 0;
     bool tooLong = false;
     bool sawAny = false;
@@ -122,6 +134,7 @@ LineReader::Result LineReader::next(Card& card) {
     // A final line without '\n' is still a record.
 
     if (!tooLong && parseDueLine(line, len, card)) {
+      cardStart = begin;
       cardEnd = offset;
       return Result::Card;
     }

@@ -68,6 +68,115 @@ TEST(ReviewTsv, MissingAndEmptyHintsAreEmptyAndExtraFieldsAreIgnored) {
   EXPECT_STREQ(card.hint, "h\\i");
 }
 
+TEST(ReviewTsv, ParsesOneToTenDecimalDueDigitsWithinUint32Range) {
+  struct DueCase {
+    const char* text;
+    uint32_t expected;
+  };
+  for (const DueCase& value : {DueCase{"0", 0u},
+                               {"7", 7u},
+                               {"12", 12u},
+                               {"123", 123u},
+                               {"1234", 1234u},
+                               {"12345", 12345u},
+                               {"123456", 123456u},
+                               {"1234567", 1234567u},
+                               {"12345678", 12345678u},
+                               {"123456789", 123456789u},
+                               {"1700000000", 1700000000u},
+                               {"0000000007", 7u},
+                               {"4294967295", 4294967295u}}) {
+    SCOPED_TRACE(value.text);
+    std::string buffer = std::string("abc\tfront\tback\thint\t") + value.text;
+    Card card;
+    ASSERT_TRUE(ReviewTsv::parseDueLine(buffer.data(), buffer.size(), card));
+    EXPECT_EQ(card.due, value.expected);
+    EXPECT_STREQ(card.id, "abc");
+    EXPECT_STREQ(card.front, "front");
+    EXPECT_STREQ(card.back, "back");
+    EXPECT_STREQ(card.hint, "hint");
+  }
+}
+
+TEST(ReviewTsv, InvalidOrEmptyDueResetsToZeroWithoutRejectingCard) {
+  for (const char* due : {"", "00000000000", "12345678901", "12a4", "-5", " 7", "7 ", "+7", "1.5", "4294967296",
+                          "9999999999", "\\t", "７"}) {
+    SCOPED_TRACE(due);
+    std::string buffer = std::string("abc\tfront\tback\thint\t") + due;
+    Card card;
+    card.due = 123u;
+    ASSERT_TRUE(ReviewTsv::parseDueLine(buffer.data(), buffer.size(), card));
+    EXPECT_EQ(card.due, 0u);
+    EXPECT_STREQ(card.hint, "hint");
+  }
+}
+
+TEST(ReviewTsv, FifthFieldKeepsHintSeparateIncludingEmptyHint) {
+  for (const char* hint : {"", "hint"}) {
+    SCOPED_TRACE(hint);
+    std::string buffer = std::string("abc\tfront\tback\t") + hint + "\t1700000000";
+    Card card;
+    ASSERT_TRUE(ReviewTsv::parseDueLine(buffer.data(), buffer.size(), card));
+    EXPECT_STREQ(card.hint, hint);
+    EXPECT_EQ(card.due, 1700000000u);
+  }
+}
+
+TEST(ReviewTsv, FieldsAfterDueAreIgnored) {
+  for (const char* suffix : {"\t", "\t9999999999", "\tignored\t7\tmore"}) {
+    SCOPED_TRACE(suffix);
+    std::string buffer = std::string("abc\ta\\tb\tc\\nd\th\\\\i\t1700000000") + suffix;
+    Card card;
+    ASSERT_TRUE(ReviewTsv::parseDueLine(buffer.data(), buffer.size(), card));
+    EXPECT_STREQ(card.id, "abc");
+    EXPECT_STREQ(card.front, "a\tb");
+    EXPECT_STREQ(card.back, "c\nd");
+    EXPECT_STREQ(card.hint, "h\\i");
+    EXPECT_EQ(card.due, 1700000000u);
+  }
+}
+
+TEST(ReviewTsv, LegacyThreeAndFourFieldsResetDueToZero) {
+  for (const char* suffix : {"", "\t", "\thint"}) {
+    SCOPED_TRACE(suffix);
+    std::string buffer = std::string("abc\ta\\tb\tc\\nd") + suffix;
+    Card card;
+    card.due = 123u;
+    ASSERT_TRUE(ReviewTsv::parseDueLine(buffer.data(), buffer.size(), card));
+    EXPECT_STREQ(card.id, "abc");
+    EXPECT_STREQ(card.front, "a\tb");
+    EXPECT_STREQ(card.back, "c\nd");
+    EXPECT_STREQ(card.hint, std::string(suffix) == "\thint" ? "hint" : "");
+    EXPECT_EQ(card.due, 0u);
+  }
+}
+
+TEST(ReviewTsv, LineStartTracksCardBytesAfterSkippedLinesAndNonZeroStart) {
+  const std::string prefix = "previous\t世界\tback\n";
+  const std::string malformed = "bad\n\n";
+  const std::string first = "first\tcafé\tback\thint\t7\n";
+  const std::string overlong = std::string(ReviewTsv::kMaxLineBytes + 1, 'x') + "\n";
+  const std::string second = "second\tf\tb\n";
+  for (bool resume : {false, true}) {
+    SCOPED_TRACE(resume);
+    const size_t start = resume ? prefix.size() : 0;
+    ByteSource source{(resume ? prefix : "") + malformed + first + overlong + second, start};
+    LineReader reader(ByteSource::read, &source, static_cast<uint32_t>(start));
+    Card card;
+    ASSERT_EQ(reader.next(card), Result::Card);
+    EXPECT_STREQ(card.id, "first");
+    EXPECT_EQ(reader.lineStart(), start + malformed.size());
+    EXPECT_EQ(reader.lineEnd(), start + malformed.size() + first.size());
+    EXPECT_EQ(reader.skipped(), 2u);
+    ASSERT_EQ(reader.next(card), Result::Card);
+    EXPECT_STREQ(card.id, "second");
+    EXPECT_EQ(reader.lineStart(), start + malformed.size() + first.size() + overlong.size());
+    EXPECT_EQ(reader.lineEnd(), source.bytes.size());
+    EXPECT_EQ(reader.skipped(), 3u);
+    EXPECT_EQ(reader.next(card), Result::Eof);
+  }
+}
+
 TEST(ReviewTsv, CountsEachMalformedLineBetweenGoodCards) {
   const std::vector<std::string> malformed = {"only\ttwo", "a b\tf\tb", "é\tf\tb", std::string(65, 'a') + "\tf\tb", ""};
   for (const auto& bad : malformed) {
@@ -127,6 +236,7 @@ TEST(ReviewTsv, FinalUnterminatedLineIsARecord) {
   ASSERT_EQ(reader.next(card), Result::Card);
   EXPECT_STREQ(card.id, "abc");
   EXPECT_STREQ(card.front, "café");
+  EXPECT_EQ(reader.lineStart(), 0u);
   EXPECT_EQ(reader.lineEnd(), source.bytes.size());
   EXPECT_EQ(reader.skipped(), 0u);
   EXPECT_EQ(reader.next(card), Result::Eof);
@@ -155,6 +265,7 @@ TEST(ReviewTsv, ResumeStartsAtSavedByteAndKeepsOffsetsAbsolute) {
   LineReader resumed(ByteSource::read, &source, saved);
   ASSERT_EQ(resumed.next(card), Result::Card);
   EXPECT_STREQ(card.id, "second");
+  EXPECT_EQ(resumed.lineStart(), saved);
   EXPECT_EQ(resumed.lineEnd(), first.size() + second.size());
   EXPECT_EQ(resumed.position(), first.size() + second.size());
   EXPECT_EQ(resumed.skipped(), 0u);

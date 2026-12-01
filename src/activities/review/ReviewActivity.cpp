@@ -3,11 +3,11 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <TrustedTime.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
 #include <iterator>
 
 #include "MappedInputManager.h"
@@ -17,24 +17,46 @@
 namespace {
 constexpr char GRADES_PATH[] = "/review/grades.tsv";
 constexpr char STATE_PATH[] = "/review/state.bin";
+constexpr char AGAIN_PATH[] = "/review/again.bin";
 constexpr int FRONT_MAX_LINES = 4;
 constexpr int HINT_MAX_LINES = 2;
 constexpr int BACK_MAX_LINES = 8;
+constexpr int64_t DAY_SECS = 86400;
 
-uint32_t readSavedOffset() {
-  HalFile f;
-  if (!Storage.openFileForRead("REVIEW", STATE_PATH, f)) return 0;
-  uint8_t b[4] = {};
-  const bool ok = f.read(b, sizeof(b)) == static_cast<int>(sizeof(b));
-  f.close();
-  return ok ? (b[0] | b[1] << 8 | b[2] << 16 | static_cast<uint32_t>(b[3]) << 24) : 0;
+uint32_t le32(const uint8_t* b) { return b[0] | b[1] << 8 | b[2] << 16 | static_cast<uint32_t>(b[3]) << 24; }
+
+void putLe32(uint8_t* b, uint32_t v) {
+  b[0] = static_cast<uint8_t>(v);
+  b[1] = static_cast<uint8_t>(v >> 8);
+  b[2] = static_cast<uint8_t>(v >> 16);
+  b[3] = static_cast<uint8_t>(v >> 24);
 }
 
-bool writeSavedOffset(uint32_t offset) {
+// state.bin: offset [, dayKey, roundBase] as u32 LE. The 4-byte form is the
+// pre-dated-deck file; its missing fields read as 0.
+bool readSavedState(uint32_t& offset, uint32_t& key, uint32_t& base) {
+  offset = key = base = 0;
+  HalFile f;
+  if (!Storage.openFileForRead("REVIEW", STATE_PATH, f)) return false;
+  uint8_t b[12] = {};
+  const int n = f.read(b, sizeof(b));
+  f.close();
+  if (n < 4) return false;
+  offset = le32(b);
+  if (n >= 12) {
+    key = le32(b + 4);
+    base = le32(b + 8);
+  }
+  return true;
+}
+
+bool writeSavedState(uint32_t offset, uint32_t key, uint32_t base) {
   HalFile f;
   if (!Storage.openFileForWrite("REVIEW", STATE_PATH, f)) return false;
-  const uint8_t b[4] = {static_cast<uint8_t>(offset), static_cast<uint8_t>(offset >> 8),
-                        static_cast<uint8_t>(offset >> 16), static_cast<uint8_t>(offset >> 24)};
+  uint8_t b[12];
+  putLe32(b, offset);
+  putLe32(b + 4, key);
+  putLe32(b + 8, base);
   const bool ok = f.write(b, sizeof(b)) == sizeof(b) && f.sync();
   return f.close() && ok;
 }
@@ -56,24 +78,64 @@ bool appendGradeLine(const char* line, size_t len) {
   return f.close() && ok;
 }
 
-// ponytail: one pass over the unread tail to show "N left"; 512 bytes of stack,
-// no heap. A 10,000-card deck is ~0.5 MB of reads. Drop the count if that is slow.
-uint32_t countLinesFrom(HalFile& file, uint32_t offset, uint32_t size) {
-  if (offset >= size || !file.seek(offset)) return 0;
+struct DeckScan {
+  uint32_t before = 0;    // lines that start before the saved offset (done)
+  uint32_t dueLeft = 0;   // lines from the offset on that are due by `now`
+  uint32_t tomorrow = 0;  // lines from the offset on that come due within a day
+  uint32_t dayKey = 0;    // largest dated `due` that is <= now
+};
+
+// One streaming pass over due.tsv with 512 bytes of stack and no heap: field 5
+// of each line is `due` (lines are escaped, so a literal tab only separates
+// fields). ponytail: a full pass per entry; a 10,000-card deck is ~0.5 MB.
+DeckScan scanDeck(HalFile& file, uint32_t offset, int64_t now) {
+  DeckScan out;
+  if (!file.seek(0)) return out;
   uint8_t buf[512];
-  uint32_t lines = 0;
-  int last = '\n';
+  uint32_t pos = 0, lineStart = 0;
+  int field = 0;
+  uint64_t due = 0;
+  bool digits = true, any = false;
+  auto endLine = [&]() {
+    const uint32_t d = field >= 4 && digits && due > 0 && due <= UINT32_MAX ? static_cast<uint32_t>(due) : 0;
+    if (lineStart < offset) {
+      ++out.before;
+    } else if (now == 0 || d == 0 || d <= now) {
+      ++out.dueLeft;
+    } else if (d <= now + DAY_SECS) {
+      ++out.tomorrow;
+    }
+    if (now != 0 && d != 0 && d <= now && d > out.dayKey) out.dayKey = d;
+    field = 0;
+    due = 0;
+    digits = true;
+    any = false;
+  };
   int n;
   while ((n = file.read(buf, sizeof(buf))) > 0) {
-    lines += static_cast<uint32_t>(std::count(buf, buf + n, '\n'));
-    last = buf[n - 1];
+    for (int i = 0; i < n; ++i, ++pos) {
+      const uint8_t c = buf[i];
+      if (c == '\n') {
+        endLine();
+        lineStart = pos + 1;
+        continue;
+      }
+      any = true;
+      if (c == '\t') {
+        ++field;
+      } else if (field == 4) {
+        digits = digits && c >= '0' && c <= '9';
+        if (digits && due <= UINT32_MAX) due = due * 10 + (c - '0');
+      }
+    }
   }
-  return lines + (last != '\n' ? 1 : 0);
+  if (any) endLine();  // a final line without '\n'
+  return out;
 }
 
-uint32_t unixTimeOrZero() {
-  const time_t now = time(nullptr);
-  return now >= 946684800 && static_cast<uint64_t>(now) <= UINT32_MAX ? static_cast<uint32_t>(now) : 0;
+uint32_t stampNow() {
+  const int64_t t = trustedtime::trustedNow();
+  return t > 0 && t <= UINT32_MAX ? static_cast<uint32_t>(t) : 0;
 }
 
 // Draws up to maxLines of wrapped text centred at y; returns the y below it.
@@ -109,6 +171,8 @@ void ReviewActivity::fail(const char* detail) {
 }
 
 void ReviewActivity::openDeck() {
+  roundAgainCount = carryCount = 0;
+  repeatList = nullptr;
   if (!Storage.exists(DUE_PATH)) {
     snprintf(errorDetail, sizeof(errorDetail), "%s", DUE_PATH);
     state = State::NoDeck;
@@ -116,15 +180,43 @@ void ReviewActivity::openDeck() {
   }
   if (!Storage.openFileForRead("REVIEW", DUE_PATH, dueFile)) return fail("cannot open due.tsv");
   dueSize = dueFile.fileSize();
+  now = trustedtime::trustedNow();
 
-  uint32_t offset = readSavedOffset();
-  if (offset > dueSize) offset = 0;  // a different deck: start over
-  totalLines = countLinesFrom(dueFile, 0, dueSize);
-  linesLeft = countLinesFrom(dueFile, offset, dueSize);
-  if (!dueFile.seek(offset)) return fail("seek failed in due.tsv");
-  reader = ReviewTsv::LineReader(&ReviewActivity::readDueByte, this, offset);
-  LOG_INF("REVIEW", "deck %lu bytes, resume at %lu, %lu lines left", static_cast<unsigned long>(dueSize),
-          static_cast<unsigned long>(offset), static_cast<unsigned long>(linesLeft));
+  uint32_t storedKey = 0;
+  readSavedState(savedOffset, storedKey, roundBase);
+  if (savedOffset > dueSize) savedOffset = storedKey = roundBase = 0;  // a different deck: start over
+  const DeckScan scan = scanDeck(dueFile, savedOffset, now);
+  doneLines = scan.before;
+  dayKey = scan.dayKey;
+  if (storedKey != dayKey || roundBase > doneLines) {
+    roundBase = doneLines;  // a new day: its rounds start here
+    if (!writeSavedState(savedOffset, dayKey, roundBase)) LOG_ERR("REVIEW", "cannot write state.bin");
+  }
+  todayTotal = (doneLines - roundBase) + scan.dueLeft;
+  tomorrow = scan.tomorrow;
+
+  // Yesterday's "again" cards come first, once.
+  HalFile f;
+  if (now != 0 && Storage.openFileForRead("REVIEW", AGAIN_PATH, f)) {
+    uint8_t b[4];
+    const bool hasKey = f.read(b, sizeof(b)) == static_cast<int>(sizeof(b));
+    const bool earlierDay = !hasKey || le32(b) != dayKey;  // today's file keeps collecting
+    while (hasKey && earlierDay && carryCount < MAX_CARRY && f.read(b, sizeof(b)) == static_cast<int>(sizeof(b))) {
+      const uint32_t off = le32(b);
+      if (off < savedOffset) carry[carryCount++] = off;  // only cards already passed
+    }
+    f.close();
+    if (earlierDay) Storage.remove(AGAIN_PATH);
+  }
+
+  LOG_INF("REVIEW", "deck %lu bytes, resume at %lu, today %lu (done %lu), tomorrow %lu, carry %lu, clock %s",
+          static_cast<unsigned long>(dueSize), static_cast<unsigned long>(savedOffset),
+          static_cast<unsigned long>(todayTotal), static_cast<unsigned long>(doneLines - roundBase),
+          static_cast<unsigned long>(tomorrow), static_cast<unsigned long>(carryCount), now ? "yes" : "no");
+
+  if (carryCount && startRepeats(carry, carryCount)) return;
+  if (!dueFile.seek(savedOffset)) return fail("seek failed in due.tsv");
+  reader = ReviewTsv::LineReader(&ReviewActivity::readDueByte, this, savedOffset);
   loadNext();
 }
 
@@ -132,11 +224,11 @@ void ReviewActivity::loadNext() {
   const uint32_t skippedBefore = reader.skipped();
   const auto result = reader.next(card);
   const uint32_t skippedNow = reader.skipped() - skippedBefore;
-  linesLeft -= std::min(linesLeft, skippedNow);
   if (skippedNow) LOG_INF("REVIEW", "skipped %lu malformed line(s)", static_cast<unsigned long>(skippedNow));
 
   if (result == ReviewTsv::LineReader::Result::Card) {
-    state = State::Front;
+    // The deck is sorted by `due`: the first card that is not due yet ends today.
+    state = now == 0 || card.due == 0 || card.due <= now ? State::Front : State::DoneToday;
   } else if (reader.position() < dueSize) {
     fail("read failed in due.tsv");
   } else {
@@ -146,23 +238,105 @@ void ReviewActivity::loadNext() {
 
 bool ReviewActivity::grade(bool good) {
   char line[ReviewTsv::kMaxGradeLineBytes];
-  const size_t len = ReviewTsv::formatGradeLine(line, sizeof(line), unixTimeOrZero(), card.id, good);
+  const size_t len = ReviewTsv::formatGradeLine(line, sizeof(line), stampNow(), card.id, good);
   // Grade first, then move the offset: a reset in between re-shows one card
   // (a duplicate grade) instead of losing one.
   if (len == 0 || !appendGradeLine(line, len)) {
     fail("cannot write grades.tsv");
     return false;
   }
-  if (!writeSavedOffset(reader.lineEnd())) {
+  ++reviewed;
+
+  if (repeatList) {  // a repeat is practice: no offset, no further repeats
+    ++repeatIndex;
+    showRepeat();
+    return true;
+  }
+
+  const uint32_t start = reader.lineStart();
+  if (!writeSavedState(reader.lineEnd(), dayKey, roundBase)) {
     fail("cannot write state.bin");
     return false;
   }
-  ++reviewed;
-  if (linesLeft) --linesLeft;
+  savedOffset = reader.lineEnd();
+  ++doneLines;
+  if (!good) {
+    if (roundAgainCount < ROUND_SIZE) roundAgain[roundAgainCount++] = start;
+    rememberForTomorrow(start);
+  }
   loadNext();
-  // a full round behind us and cards still ahead: pause on the round screen
-  if (state == State::Front && (totalLines - linesLeft) % ROUND_SIZE == 0) state = State::RoundDone;
+  afterRound();
   return true;
+}
+
+// After a normal grade: at the end of a round (or of today's cards), repeat
+// this round's "again" cards, then pause on the round screen.
+void ReviewActivity::afterRound() {
+  const bool fullRound = (doneLines - roundBase) % ROUND_SIZE == 0;
+  if ((fullRound || state != State::Front) && roundAgainCount && startRepeats(roundAgain, roundAgainCount)) return;
+  if (state == State::Front && fullRound) state = State::RoundDone;
+}
+
+bool ReviewActivity::startRepeats(const uint32_t* list, uint32_t count) {
+  repeatList = list;
+  repeatCount = count;
+  repeatIndex = 0;
+  showRepeat();
+  return state != State::SdError;
+}
+
+void ReviewActivity::showRepeat() {
+  while (repeatIndex < repeatCount) {
+    const uint32_t off = repeatList[repeatIndex];
+    if (off < dueSize && dueFile.seek(off)) {
+      reader = ReviewTsv::LineReader(&ReviewActivity::readDueByte, this, off);
+      if (reader.next(card) == ReviewTsv::LineReader::Result::Card) {
+        state = State::Front;
+        return;
+      }
+    }
+    ++repeatIndex;  // unreadable: skip it
+  }
+  endRepeats();
+}
+
+void ReviewActivity::endRepeats() {
+  const bool wasRound = repeatList == roundAgain;
+  repeatList = nullptr;
+  repeatCount = repeatIndex = 0;
+  (wasRound ? roundAgainCount : carryCount) = 0;
+  if (!dueFile.seek(savedOffset)) return fail("seek failed in due.tsv");
+  reader = ReviewTsv::LineReader(&ReviewActivity::readDueByte, this, savedOffset);
+  loadNext();
+  if (wasRound && state == State::Front && doneLines > roundBase && (doneLines - roundBase) % ROUND_SIZE == 0) {
+    state = State::RoundDone;
+  }
+}
+
+// again.bin: u32 dayKey, then u32 offsets of cards graded "again" that day.
+void ReviewActivity::rememberForTomorrow(uint32_t offset) {
+  if (now == 0) return;  // no clock, no "tomorrow"
+  bool fresh = true;
+  HalFile probe;
+  if (Storage.openFileForRead("REVIEW", AGAIN_PATH, probe)) {
+    uint8_t b[4];
+    const size_t size = probe.fileSize();
+    fresh = probe.read(b, sizeof(b)) != static_cast<int>(sizeof(b)) || le32(b) != dayKey;
+    probe.close();
+    if (!fresh && size >= 4 + 4 * MAX_CARRY) return;  // full
+    if (fresh) Storage.remove(AGAIN_PATH);
+  }
+  HalFile f = Storage.open(AGAIN_PATH, O_WRONLY | O_CREAT | O_AT_END);
+  if (!f) {
+    LOG_ERR("REVIEW", "cannot write again.bin");
+    return;
+  }
+  uint8_t b[8];
+  putLe32(b, dayKey);
+  putLe32(b + 4, offset);
+  const bool ok = fresh ? f.write(b, 8) == 8 : f.write(b + 4, 4) == 4;
+  if (!(ok && f.sync())) LOG_ERR("REVIEW", "cannot write again.bin");
+  f.close();
 }
 
 void ReviewActivity::loop() {
@@ -211,7 +385,7 @@ void ReviewActivity::loop() {
     return;
   }
 
-  // Done or error: any button exits.
+  // Done, done for today or error: any button exits.
   if (mappedInput.wasPressed(Button::Back)) {
     finishAfterBackPress();
     return;
@@ -231,8 +405,9 @@ void ReviewActivity::render(RenderLock&&) {
   const int textWidth = pageWidth - metrics.contentSidePadding * 2;
   const int bottom = pageHeight - metrics.buttonHintsHeight - metrics.verticalSpacing;
   char buf[64];
-  const uint32_t done = totalLines - std::min(linesLeft, totalLines);
-  const auto rounds = static_cast<unsigned long>((totalLines + ROUND_SIZE - 1) / ROUND_SIZE);
+  const uint32_t done = doneLines - roundBase;  // today's cards graded
+  const uint32_t left = todayTotal > done ? todayTotal - done : 0;
+  const auto rounds = static_cast<unsigned long>(std::max<uint32_t>((todayTotal + ROUND_SIZE - 1) / ROUND_SIZE, 1));
 
   renderer.clearScreen();
 
@@ -253,9 +428,13 @@ void ReviewActivity::render(RenderLock&&) {
       drawWrapped(renderer, UI_10_FONT_ID, y + metrics.verticalSpacing * 2, card.back, textWidth, BACK_MAX_LINES);
     }
 
-    const uint32_t leftInRound = std::min(ROUND_SIZE - done % ROUND_SIZE, std::max<uint32_t>(linesLeft, 1));
-    snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_LEFT_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE + 1),
-             rounds, static_cast<unsigned long>(leftInRound));
+    if (repeatList) {
+      snprintf(buf, sizeof(buf), tr(STR_REVIEW_REPEAT_FORMAT), static_cast<unsigned long>(repeatCount - repeatIndex));
+    } else {
+      const uint32_t leftInRound = std::min(ROUND_SIZE - done % ROUND_SIZE, std::max<uint32_t>(left, 1));
+      snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_LEFT_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE + 1),
+               rounds, static_cast<unsigned long>(leftInRound));
+    }
     renderer.drawCenteredText(SMALL_FONT_ID, bottom - renderer.getLineHeight(SMALL_FONT_ID), buf);
 
     const auto labels = state == State::Front ? mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)),
@@ -269,7 +448,7 @@ void ReviewActivity::render(RenderLock&&) {
       snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_DONE_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE),
                rounds);
       renderer.drawCenteredText(UI_12_FONT_ID, mid - 20, buf, true, EpdFontFamily::BOLD);
-      snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_NEXT_FORMAT), static_cast<unsigned long>(linesLeft));
+      snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_NEXT_FORMAT), static_cast<unsigned long>(left));
       renderer.drawCenteredText(UI_10_FONT_ID, mid + 15, buf);
       const auto labels =
           mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_REVIEW_NEXT_ROUND), "", "");
@@ -280,6 +459,12 @@ void ReviewActivity::render(RenderLock&&) {
     if (state == State::Done) {
       snprintf(buf, sizeof(buf), tr(STR_REVIEW_DONE_FORMAT), static_cast<unsigned long>(reviewed));
       renderer.drawCenteredText(UI_12_FONT_ID, mid, buf, true, EpdFontFamily::BOLD);
+    } else if (state == State::DoneToday) {
+      renderer.drawCenteredText(UI_12_FONT_ID, mid - 20, tr(STR_REVIEW_DONE_TODAY), true, EpdFontFamily::BOLD);
+      if (tomorrow) {
+        snprintf(buf, sizeof(buf), tr(STR_REVIEW_TOMORROW_FORMAT), static_cast<unsigned long>(tomorrow));
+        renderer.drawCenteredText(UI_10_FONT_ID, mid + 15, buf);
+      }
     } else {
       renderer.drawCenteredText(UI_12_FONT_ID, mid - 20,
                                 state == State::NoDeck ? tr(STR_REVIEW_NO_DECK) : tr(STR_REVIEW_SD_ERROR), true,

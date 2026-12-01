@@ -21,6 +21,7 @@ extern GfxRenderer renderer;
 #include <LibraryBuilder.h>
 #include <Logging.h>
 #include <SdCardFontSystem.h>
+#include <TrustedTime.h>
 #include <esp_rom_crc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -712,6 +713,24 @@ void handleRename() {
   }
 }
 
+// CrossInk fork (review dated deck): the Mac sets the clock over USB, for
+// readers that never join Wi-Fi. Payload is the epoch as decimal text in the
+// path field. trustedtime::adopt() keeps its floor rules (never rewinds).
+void handleClock() {
+  char text[24];
+  if (!readPath(text, sizeof(text))) return;
+  char* end = nullptr;
+  const long long epoch = strtoll(text, &end, 10);
+  if (end == text || *end != '\0') {
+    writeLine("ERR:bad_clock\n");
+    return;
+  }
+  trustedtime::adopt(epoch);
+  trustedtime::note();
+  const int64_t now = trustedtime::trustedNow();
+  writeLine(now >= epoch - 300 && now <= epoch + 300 ? "OK\n" : "ERR:clock_rejected\n");
+}
+
 void handleRead() {
   char path[PATH_BUFFER_SIZE];
   if (!readNormalizedPath(path, sizeof(path))) return;
@@ -918,6 +937,9 @@ ProcessResult handleCommand() {
       break;
     case 'T':
       handleRead();
+      break;
+    case 'C':
+      handleClock();
       break;
     case 'P':
       return handleProgressSync() ? ProcessResult::SyncActivity : ProcessResult::None;

@@ -7,6 +7,7 @@ Usage: pio run -e simulator && python3 tools/sim_review_check.py [--shots DIR]
 """
 
 import argparse
+import datetime
 import os
 import pathlib
 import subprocess
@@ -95,7 +96,7 @@ def main() -> int:
         for name, deck in (("small", DECK3), ("big", big)):
             fs = new_fs(tmp, name, deck)
             out = run_sim(fs, open_keys)
-            line = next(l for l in out.splitlines() if "lines left" in l)
+            line = next(l for l in out.splitlines() if "[REVIEW] deck" in l)
             times[name] = line
         print("ok  open log:\n   ", times["small"].strip(), "\n   ", times["big"].strip())
 
@@ -118,6 +119,42 @@ def main() -> int:
         ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
         assert ids == [f"c{i}" for i in range(1, 14)], ids
         print("ok  rounds of 12: pause after c12, leave + return and Next round both continue at c13")
+
+        # 6. Dated deck (the simulator runs on the host clock): yesterday's and
+        #    today's cards show, then "Done for today"; tomorrow's waits.
+        today = datetime.date.today()
+        mid = lambda d: int(time.mktime(datetime.datetime.combine(d, datetime.time()).timetuple()))
+        day = datetime.timedelta(days=1)
+        dated = (f"d1\tf1\tb1\t\t{mid(today - day)}\nd2\tf2\tb2\t\t{mid(today - day)}\n"
+                 f"d3\tf3\tb3\t\t{mid(today)}\nd4\tf4\tb4\t\t{mid(today + day)}\nd5\tf5\tb5\t\t{mid(today + 2 * day)}\n")
+        fs = new_fs(tmp, "dated", dated)
+        out = run_sim(fs, open_keys + ["CONFIRM", "RIGHT"] * 3,
+                      {4000 + (n + 6) * STEP + 800: str(shots_dir / "done-today.bmp")} if shots_dir else None)
+        ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert ids == ["d1", "d2", "d3"], ids
+        assert "today 3 (done 0), tomorrow 1" in out, [l for l in out.splitlines() if "REVIEW" in l]
+        print("ok  dated deck: today's 3 cards, then done for today (1 tomorrow)")
+
+        # 7. "Again" repeats once at the end of the round (here: end of today's cards).
+        fs = new_fs(tmp, "again", f"a1\tf1\tb1\t\t{mid(today)}\na2\tf2\tb2\t\t{mid(today)}\n")
+        run_sim(fs, open_keys + ["CONFIRM", "LEFT", "CONFIRM", "RIGHT", "CONFIRM", "RIGHT"])
+        grades = [g.split("\t")[1:] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert grades == [["a1", "again"], ["a2", "good"], ["a1", "good"]], grades
+        again = (fs / "review" / "again.bin").read_bytes()
+        assert again == mid(today).to_bytes(4, "little") + (0).to_bytes(4, "little"), again
+        print("ok  again: repeated at round end, remembered for tomorrow")
+
+        # 8. Next day: yesterday's "again" card comes first, then today's; the file is used up.
+        y1 = f"y1\tfy\tby\t\t{mid(today - day)}\n"
+        fs = new_fs(tmp, "carry", y1 + f"t1\tft\tbt\t\t{mid(today)}\n")
+        state = len(y1).to_bytes(4, "little") + mid(today - day).to_bytes(4, "little") + (0).to_bytes(4, "little")
+        (fs / "review" / "state.bin").write_bytes(state)
+        (fs / "review" / "again.bin").write_bytes(mid(today - day).to_bytes(4, "little") + (0).to_bytes(4, "little"))
+        run_sim(fs, open_keys + ["CONFIRM", "RIGHT", "CONFIRM", "RIGHT"])
+        ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert ids == ["y1", "t1"], ids
+        assert not (fs / "review" / "again.bin").exists()
+        print("ok  next day: yesterday's again card first, then today's")
 
         # 4. No deck at all: Review entry hidden, Home still works.
         fs = tmp / "nodeck" / "fs_"

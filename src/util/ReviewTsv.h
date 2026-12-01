@@ -4,7 +4,7 @@
 #include <cstdint>
 
 // Line parsing and offset bookkeeping for the flashcard review files on the SD card:
-//   /review/due.tsv     card_id \t front \t back [\t hint]   (written by the Mac)
+//   /review/due.tsv     card_id \t front \t back [\t hint [\t due]]   (written by the Mac)
 //   /review/grades.tsv  unix_time \t card_id \t again|good    (appended by the X4)
 // UTF-8, one record per line, '\n' line ends, no header. Inside fields a tab is
 // written "\t", a newline "\n" and a backslash "\\"; other bytes are literal.
@@ -22,6 +22,7 @@ struct Card {
   const char* front = "";
   const char* back = "";
   const char* hint = "";  // "" when the field is empty or missing
+  uint32_t due = 0;       // unix time the card becomes due (local midnight, set by the Mac); 0 = due now
 };
 
 // card_id: 1-64 bytes of [A-Za-z0-9_-].
@@ -41,7 +42,8 @@ size_t unescapeField(char* buf, size_t len);
 // Parses one due.tsv line (without its '\n') in place. buf must hold len + 1
 // bytes. On success the Card's pointers point into buf. Returns false for a
 // line with fewer than 3 fields, an invalid card_id, or len > kMaxLineBytes.
-// Fields past the 4th are ignored.
+// The optional 5th field is `due`: decimal unix seconds, at most 10 digits;
+// anything else there reads as 0 (due now). Fields past the 5th are ignored.
 bool parseDueLine(char* buf, size_t len, Card& out);
 
 // Formats "unix_time\tcard_id\tgood|again\n" into dst. Returns the length
@@ -68,6 +70,8 @@ class LineReader {
   // Byte offset just past the last returned card's line (its '\n' included):
   // the offset of the next unseen card, to persist after grading.
   uint32_t lineEnd() const { return cardEnd; }
+  // Byte offset where the last returned card's line starts.
+  uint32_t lineStart() const { return cardStart; }
   // Byte offset of the reader itself (end of the last line consumed).
   uint32_t position() const { return offset; }
   uint32_t skipped() const { return skippedLines; }
@@ -77,6 +81,7 @@ class LineReader {
   void* ctx;
   uint32_t offset;
   uint32_t cardEnd;
+  uint32_t cardStart = 0;
   uint32_t skippedLines = 0;
   char line[kMaxLineBytes + 1] = {};
 };

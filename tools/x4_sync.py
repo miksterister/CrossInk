@@ -51,6 +51,7 @@ WORDDEX_PATH = "/review/worddex.tsv"   # src/util/WordDexQueue.h
 # is drawn here as a 1-bit BMP and shipped as "img:<name>" (ReviewActivity draws it).
 MYANMAR = re.compile("[\u1000-\u109f\ua9e0-\ua9ff\uaa60-\uaa7f]")
 PICTURE_FONT = "/System/Library/Fonts/Supplemental/Myanmar Sangam MN.ttc"   # shapes Burmese, has Latin
+PICTURE_BOLD, PICTURE_REGULAR = 1, 0   # faces in the .ttc: script lines bold (regular is thin on e-ink)
 PICTURE_WIDTH = 440   # X4 portrait width 480 minus 2 × theme contentSidePadding (20)
 PICTURE_SIZES = {"front": 34, "back": 28, "hint": 22}   # px; roughly the X4's UI_12 / UI_10 / small fonts
 IMG_DIR = "/review/img"
@@ -172,11 +173,16 @@ def _deck_card(c: dict, prefix: str) -> dict | None:
     if fb is None:
         return None
     front, back = fb
-    reading = (c.get("reading") or "").strip()   # Mingala's romanization
-    if reading and reading != back:
-        back = f"{back} ({reading})"
+    # Mingala's romanization goes on its own line under the script, on whichever side shows it.
+    reading, display = (c.get("reading") or "").strip(), c.get("display") or ""
+    if reading and reading != display and MYANMAR.search(display):
+        if front == display:
+            front = f"{display}\n{reading}"
+        elif back == display:
+            back = f"{display}\n{reading}"
     note = (c.get("note") or "").strip()
-    card = {"card_id": card_id(c, prefix), "front": front, "back": f"{back} — {note}" if note else back,
+    sep = "\n" if MYANMAR.search(back) else " — "   # a picture can break lines; the X4's text can't
+    card = {"card_id": card_id(c, prefix), "front": front, "back": f"{back}{sep}{note}" if note else back,
             "hint": c.get("hint") or "", "due": local_midnight(int(c.get("day") or 0))}
     if len(due_tsv([card])) > MAX_LINE_BYTES:
         card["back"] = back   # ponytail: drop the example sentence before the firmware drops the card
@@ -203,21 +209,32 @@ def due_tsv(cards: list[dict]) -> bytes:
 
 
 def render_picture(text: str, size: int) -> bytes:
-    """`text` as a centred, word-wrapped 1-bit BMP, cropped to the ink."""
+    """`text` as a centred, word-wrapped 1-bit BMP, cropped to the ink. Each "\n" starts a
+    new line; a pure-Burmese line is bold at `size`, any line with Latin letters (the
+    romanization, a note) regular and smaller, so the script stays the main thing."""
     from PIL import Image, ImageDraw, ImageFont
-    font = ImageFont.truetype(PICTURE_FONT, size, layout_engine=ImageFont.Layout.RAQM)
-    lines: list[str] = []
-    for word in text.split():
-        if lines and font.getlength(f"{lines[-1]} {word}") <= PICTURE_WIDTH:
-            lines[-1] += f" {word}"
-        else:
-            lines.append(word)
-    width = max([PICTURE_WIDTH] + [int(font.getlength(ln)) + 1 for ln in lines])   # wider: the X4 scales it down
-    line_h = int(size * 1.7)   # Burmese stacks marks above and below the letters
-    im = Image.new("1", (width, max(line_h * len(lines), 1)), 1)
+
+    def face(index: int, px: int):
+        return ImageFont.truetype(PICTURE_FONT, px, index=index, layout_engine=ImageFont.Layout.RAQM)
+
+    script, latin = face(PICTURE_BOLD, size), face(PICTURE_REGULAR, int(size * 0.8))
+    lines: list[tuple[str, object, int]] = []   # (text, font, line height)
+    for para in text.split("\n"):
+        burmese = bool(MYANMAR.search(para)) and not re.search("[A-Za-z]", para)
+        font, line_h = (script, int(size * 1.7)) if burmese else (latin, int(size * 1.35))   # Burmese stacks marks
+        start = len(lines)
+        for word in para.split():
+            if len(lines) > start and font.getlength(f"{lines[-1][0]} {word}") <= PICTURE_WIDTH:
+                lines[-1] = (f"{lines[-1][0]} {word}", font, line_h)
+            else:
+                lines.append((word, font, line_h))
+    width = max([PICTURE_WIDTH] + [int(f.getlength(ln)) + 1 for ln, f, _ in lines])   # wider: the X4 scales it down
+    im = Image.new("1", (width, max(sum(h for *_, h in lines), 1)), 1)
     draw = ImageDraw.Draw(im)
-    for i, ln in enumerate(lines):
-        draw.text(((width - font.getlength(ln)) / 2, i * line_h + size * 0.3), ln, font=font, fill=0)
+    y = 0
+    for ln, font, line_h in lines:
+        draw.text(((width - font.getlength(ln)) / 2, y + line_h * 0.15), ln, font=font, fill=0)
+        y += line_h
     box = im.convert("L").point(lambda v: 255 - v).getbbox()
     if box:
         im = im.crop((max(box[0] - 2, 0), max(box[1] - 2, 0), min(box[2] + 2, width), min(box[3] + 2, im.height)))

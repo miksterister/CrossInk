@@ -982,9 +982,58 @@ class MingalaHookTests(unittest.TestCase):
                          ["13-r-2", "14-r-2", "my60-r-2", "my61-r-2", "12-r-2", "my59-r-2"])
         self.assertEqual([card["due"] for card in cards],
                          [self.sync.local_midnight(day) for day in (0, 0, 0, 0, 1, 1)])
+        self.assertEqual([card["front"] for card in cards],
+                         ["hola", "hola", "လွမ်းတယ်", "လွမ်းတယ်\nI miss you", "hola",
+                          "လွမ်းတယ်\na yan lwan deh"])
         self.assertEqual([card["back"] for card in cards],
-                         ["hello", "hello", "I miss you", "I miss you", "hello", "I miss you (a yan lwan deh)"])
+                         ["hello", "hello", "I miss you", "I miss you", "hello", "I miss you"])
         self.assertEqual([call.args[0] for call in self.request.call_args_list], list(self.sources.values()))
+
+    def test_deck_card_reading_follows_myanmar_display_for_each_card_type(self):
+        for card_type in ("recognize", "listen", "present", "produce"):
+            with self.subTest(card_type=card_type):
+                card = self.sync._deck_card({
+                    "item_id": 59, "type": card_type, "skill": "produce" if card_type == "produce" else "recognize",
+                    "reps": 2, "display": "လွမ်းတယ်", "reading": "a yan lwan deh",
+                    "gloss": "miss", "answer_gloss": "I miss you",
+                }, "my")
+                if card_type == "produce":
+                    self.assertEqual((card["front"], card["back"]), ("miss", "လွမ်းတယ်\na yan lwan deh"))
+                else:
+                    self.assertEqual((card["front"], card["back"]), ("လွမ်းတယ်\na yan lwan deh", "I miss you"))
+
+    def test_deck_card_omits_reading_when_absent_identical_or_not_myanmar(self):
+        for card_type in ("recognize", "produce"):
+            for display, reading_fields in (
+                ("လွမ်းတယ်", {}),
+                ("လွမ်းတယ်", {"reading": None}),
+                ("လွမ်းတယ်", {"reading": ""}),
+                ("လွမ်းတယ်", {"reading": "လွမ်းတယ်"}),
+                ("hola", {"reading": "oh la"}),
+            ):
+                with self.subTest(card_type=card_type, display=display, reading=reading_fields):
+                    card = self.sync._deck_card({
+                        "item_id": 59, "type": card_type, "skill": card_type, "reps": 2,
+                        "display": display, "gloss": "hello", **reading_fields,
+                    }, "my")
+                    expected = ("hello", display) if card_type == "produce" else (display, "hello")
+                    self.assertEqual((card["front"], card["back"]), expected)
+
+    def test_deck_card_note_separator_depends_on_back_script(self):
+        for prefix, card_type, display, gloss, reading, expected_back in (
+            ("my", "produce", "လွမ်းတယ်", "miss", "a yan lwan deh", "လွမ်းတယ်\na yan lwan deh\nnote"),
+            ("my", "produce", "လွမ်းတယ်", "miss", None, "လွမ်းတယ်\nnote"),
+            ("my", "recognize", "လွမ်းတယ်", "miss", "a yan lwan deh", "miss — note"),
+            ("my", "recognize", "hello", "မင်္ဂလာ", None, "မင်္ဂလာ\nnote"),
+            ("", "recognize", "hola", "hello", None, "hello — note"),
+            ("", "produce", "hola", "hello", None, "hola — note"),
+        ):
+            with self.subTest(prefix=prefix, card_type=card_type, reading=reading, gloss=gloss):
+                card = self.sync._deck_card({
+                    "item_id": 59, "type": card_type, "skill": card_type, "reps": 2,
+                    "display": display, "gloss": gloss, "reading": reading, "note": "note",
+                }, prefix)
+                self.assertEqual(card["back"], expected_back)
 
 
 class PictureTests(unittest.TestCase):
@@ -994,6 +1043,37 @@ class PictureTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.data_dir = Path(temp.name) / "data"
+
+    def test_render_picture_newline_adds_height_and_preserves_one_bit_bmp(self):
+        if not Path(self.sync.PICTURE_FONT).is_file():
+            self.skipTest("Myanmar font missing")
+        size = self.sync.PICTURE_SIZES["front"]
+        heights = []
+        for text in ("မင်္ဂလာ", "မင်္ဂလာ\nmingala"):
+            with self.subTest(text=text):
+                data = self.sync.render_picture(text, size)
+                self.assertEqual(data[:2], b"BM")
+                self.assertEqual(struct.unpack_from("<H", data, 28)[0], 1)
+                heights.append(abs(struct.unpack_from("<i", data, 22)[0]))
+        self.assertGreater(heights[1], heights[0])
+
+    def test_render_picture_uses_bold_script_and_smaller_regular_latin(self):
+        if not Path(self.sync.PICTURE_FONT).is_file():
+            self.skipTest("Myanmar font missing")
+        from PIL import ImageFont
+
+        truetype = ImageFont.truetype
+        calls = []
+
+        def record_truetype(font, size, *args, **kwargs):
+            calls.append((kwargs.get("index", 0), size))
+            return truetype(font, size, *args, **kwargs)
+
+        size = self.sync.PICTURE_SIZES["front"]
+        with mock.patch.object(ImageFont, "truetype", side_effect=record_truetype):
+            self.sync.render_picture("မင်္ဂလာ\nmingala", size)
+        self.assertIn((self.sync.PICTURE_BOLD, size), calls)
+        self.assertTrue(any(index == self.sync.PICTURE_REGULAR and px < size for index, px in calls), calls)
 
     def test_picture_fields_render_deduplicate_and_preserve_latin(self):
         if not Path(self.sync.PICTURE_FONT).is_file():

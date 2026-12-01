@@ -345,8 +345,8 @@ class SyncTests(DeviceTest):
         self.device.files["/review/state.bin"] = b"stale state"
         self.device.files["/review/again.bin"] = b"stale again"
         self.device.book("epub_9", "lookup|D\n", "Book")
-        cards = [{"card_id": "abc", "front": "a\tb\nc\\d 世界", "back": "答\n\t\\", "hint": "h\t\n\\"},
-                 {"card_id": "Z_9-", "front": "plain", "back": "back", "hint": ""}]
+        cards = [{"card_id": "42-r-0", "front": "a\tb\nc\\d 世界", "back": "答\n\t\\", "hint": "h\t\n\\"},
+                 {"card_id": "9-p-1", "front": "plain", "back": "back", "hint": ""}]
 
         def import_grades(text):
             self.assertEqual(text, self.GRADES.decode())
@@ -362,7 +362,7 @@ class SyncTests(DeviceTest):
             self.assertEqual(self.sync.run(self.device.base_url, self.data_dir), (2, 2, 1))
         importer.assert_called_once_with(self.GRADES.decode())
         due.assert_called_once_with()
-        expected = "abc\ta\\tb\\nc\\\\d 世界\t答\\n\\t\\\\\th\\t\\n\\\\\nZ_9-\tplain\tback\t\n".encode()
+        expected = "42-r-0\ta\\tb\\nc\\\\d 世界\t答\\n\\t\\\\\th\\t\\n\\\\\n9-p-1\tplain\tback\t\n".encode()
         self.assertEqual(self.device.uploads, [("/review", "due.tsv", expected)])
         self.assertEqual(self.device.files["/review/due.tsv"], expected)
         self.assertNotIn("/review/state.bin", self.device.files)
@@ -374,34 +374,139 @@ class SyncTests(DeviceTest):
         grade_delete = requests.index(("POST", "/delete", self.GRADE_PATH))
         upload = requests.index(("POST", "/upload", "/review"))
         self.assertLess(download, grade_delete)
-        for path in ("/review/due.tsv", "/review/state.bin", "/review/again.bin"):
+        self.assertNotIn(("POST", "/delete", "/review/due.tsv"), requests)
+        for path in ("/review/state.bin", "/review/again.bin"):
             deletion = requests.index(("POST", "/delete", path))
             self.assertLess(grade_delete, deletion)
             self.assertLess(deletion, upload)
         state_delete = requests.index(("POST", "/delete", "/review/state.bin"))
         self.assertEqual(requests[state_delete + 1], ("POST", "/delete", "/review/again.bin"))
+        self.assertEqual(requests[upload + 1:upload + 4], [
+            ("POST", "/delete", "/review/my/state.bin"),
+            ("POST", "/delete", "/review/my/again.bin"),
+            ("POST", "/delete", "/review/my/due.tsv"),
+        ])
         self.assertLess(upload, requests.index(("GET", "/api/files", "/.crosspoint")))
         self.assertNotIn(("POST", "/mkdir", "/"), requests)
 
     def test_missing_review_directory_and_404_files_are_allowed(self):
         self.device.directories.remove("/review")
         del self.device.files[self.GRADE_PATH]
-        cards = [{"card_id": "one", "front": "f", "back": "b", "hint": ""}]
+        cards = [{"card_id": "1-r-0", "front": "f", "back": "b", "hint": ""}]
         with mock.patch.object(self.sync, "lingua_import_grades") as importer, \
                 mock.patch.object(self.sync, "lingua_due_cards", return_value=cards):
             self.assertEqual(self.sync.run(self.device.base_url, self.data_dir), (0, 1, 0))
         importer.assert_not_called()
         self.assertIn("/review", self.device.directories)
-        self.assertEqual(self.device.uploads, [("/review", "due.tsv", b"one\tf\tb\t\n")])
+        self.assertEqual(self.device.uploads, [("/review", "due.tsv", b"1-r-0\tf\tb\t\n")])
         requests = self.device.requests
         listing = requests.index(("GET", "/api/files", "/"))
         mkdir = requests.index(("POST", "/mkdir", "/"))
         upload = requests.index(("POST", "/upload", "/review"))
         self.assertLess(listing, mkdir)
         self.assertLess(mkdir, upload)
-        for path in ("/review/due.tsv", "/review/state.bin", "/review/again.bin"):
+        self.assertNotIn(("POST", "/delete", "/review/due.tsv"), requests)
+        for path in ("/review/state.bin", "/review/again.bin"):
             self.assertLess(requests.index(("POST", "/delete", path)), upload)
         self.assertNotIn(("POST", "/delete", self.GRADE_PATH), requests)
+
+    def test_split_deck_uploads_follow_all_pictures_and_reset_each_folder(self):
+        cards = [
+            {"card_id": "my59-r-2", "front": "မင်္ဂလာ", "back": "hello", "hint": "မြန်မာ"},
+            {"card_id": "12-r-3", "front": "hola", "back": "hello", "hint": ""},
+        ]
+        with mock.patch.object(self.sync, "lingua_import_grades", return_value=2), \
+                mock.patch.object(self.sync, "lingua_due_cards", return_value=cards), \
+                mock.patch.object(self.sync, "render_picture", return_value=b"BM-fake") as render, \
+                mock.patch.object(self.sync, "wifi_mkdir", wraps=self.sync.wifi_mkdir) as mkdir:
+            self.assertEqual(self.sync.run(self.device.base_url, self.data_dir), (2, 2, 0))
+        self.assertEqual(render.call_args_list, [
+            mock.call("မင်္ဂလာ", self.sync.PICTURE_SIZES["front"]),
+            mock.call("မြန်မာ", self.sync.PICTURE_SIZES["hint"]),
+        ])
+        mkdir.assert_any_call(self.device.base_url, "/review", "my")
+        uploads = self.device.uploads
+        self.assertEqual(len(uploads), 4)
+        self.assertEqual(uploads[-2], ("/review", "due.tsv", b"12-r-3\thola\thello\t\n"))
+        self.assertEqual(uploads[-1][:2], ("/review/my", "due.tsv"))
+        deck = uploads[-1][2].decode().splitlines()
+        self.assertEqual(len(deck), 1)
+        burmese = deck[0].split("\t")
+        self.assertEqual(burmese[0], "my59-r-2")
+        self.assertEqual(burmese[2], "hello")
+        for field in (burmese[1], burmese[3]):
+            self.assertTrue(field.startswith("img:"))
+        self.assertEqual(uploads[:-2], [
+            ("/review/img", field[4:], b"BM-fake") for field in (burmese[1], burmese[3])
+        ])
+        for folder, _, payload in uploads[-2:]:
+            self.assertEqual(self.device.files[f"{folder}/due.tsv"], payload)
+        requests = self.device.requests
+        reset = requests.index(("POST", "/delete", "/review/state.bin"))
+        self.assertEqual(requests[reset:reset + 8], [
+            ("POST", "/delete", "/review/state.bin"),
+            ("POST", "/delete", "/review/again.bin"),
+            ("POST", "/upload", "/review"),
+            ("POST", "/delete", "/review/my/state.bin"),
+            ("POST", "/delete", "/review/my/again.bin"),
+            ("GET", "/api/files", "/review"),
+            ("POST", "/mkdir", "/review"),
+            ("POST", "/upload", "/review/my"),
+        ])
+        for folder in ("/review", "/review/my"):
+            self.assertNotIn(("POST", "/delete", f"{folder}/due.tsv"), requests)
+        self.assertLess(requests.index(("POST", "/upload", "/review/img")), reset)
+
+    def test_empty_wifi_decks_upload_repaso_and_remove_mingala(self):
+        for folder in ("/review", "/review/my"):
+            for name in ("state.bin", "again.bin", "due.tsv"):
+                self.device.files[f"{folder}/{name}"] = b"stale"
+        with mock.patch.object(self.sync, "lingua_import_grades", return_value=2), \
+                mock.patch.object(self.sync, "lingua_due_cards", return_value=[]), \
+                mock.patch.object(self.sync, "wifi_mkdir", wraps=self.sync.wifi_mkdir) as mkdir:
+            self.assertEqual(self.sync.run(self.device.base_url, self.data_dir), (2, 0, 0))
+        mkdir.assert_called_once_with(self.device.base_url, "/", "review")
+        self.assertEqual(self.device.uploads, [("/review", "due.tsv", b"")])
+        self.assertEqual(self.device.files["/review/due.tsv"], b"")
+        self.assertNotIn("/review/my/due.tsv", self.device.files)
+        requests = self.device.requests
+        reset = requests.index(("POST", "/delete", "/review/state.bin"))
+        self.assertEqual(requests[reset:reset + 6], [
+            ("POST", "/delete", "/review/state.bin"),
+            ("POST", "/delete", "/review/again.bin"),
+            ("POST", "/upload", "/review"),
+            ("POST", "/delete", "/review/my/state.bin"),
+            ("POST", "/delete", "/review/my/again.bin"),
+            ("POST", "/delete", "/review/my/due.tsv"),
+        ])
+        self.assertNotIn(("POST", "/delete", "/review/due.tsv"), requests)
+
+
+class SplitDeckTests(unittest.TestCase):
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+
+    def test_folders_and_card_order(self):
+        self.assertEqual(self.sync.DECK_DIRS, {"": "/review", "my": "/review/my"})
+        self.assertEqual(list(self.sync.DECK_DIRS.values()), ["/review", "/review/my"])
+        cards = [{"card_id": cid} for cid in ("my59-r-2", "12-r-3", "my1-n-0", "2-p-1")]
+        decks = self.sync.split_decks(cards)
+        self.assertEqual(list(decks), ["/review", "/review/my"])
+        self.assertEqual(decks, {"/review": [cards[1], cards[3]], "/review/my": [cards[0], cards[2]]})
+        self.assertEqual([c["card_id"] for c in cards], ["my59-r-2", "12-r-3", "my1-n-0", "2-p-1"])
+
+    def test_empty_and_single_source_keep_both_folders(self):
+        repaso = {"card_id": "12-r-3"}
+        mingala = {"card_id": "my59-r-2"}
+        for cards, expected in (
+            ([], {"/review": [], "/review/my": []}),
+            ([repaso], {"/review": [repaso], "/review/my": []}),
+            ([mingala], {"/review": [], "/review/my": [mingala]}),
+        ):
+            with self.subTest(cards=cards):
+                decks = self.sync.split_decks(cards)
+                self.assertEqual(decks, expected)
+                self.assertEqual(list(decks), ["/review", "/review/my"])
 
 
 class LocalMidnightTests(unittest.TestCase):
@@ -438,6 +543,104 @@ class LocalMidnightTests(unittest.TestCase):
         time.tzset()
 
 
+class WordDexCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+        self.enterContext(mock.patch.object(self.sync, "WORDDEX_URL", "https://worddex.invalid"))
+        self.urlopen = self.enterContext(mock.patch("x4_sync.urllib.request.urlopen"))
+
+    def test_malformed_lines_drop_without_http(self):
+        for line in ("", "1700000000", "word without tabs", "0\t", "0\t \tBook\tAuthor"):
+            with self.subTest(line=line):
+                self.assertEqual(self.sync.worddex_capture(line), "drop")
+        self.urlopen.assert_not_called()
+
+    def test_success_posts_exact_url_method_and_stripped_json(self):
+        cases = (
+            ("1700000000\t niño \t A Book \t An Author ", "A Book", "An Author"),
+            ("0\t niño ", "", ""),
+            ("0\t niño \t Title ", "Title", ""),
+            ("0\t niño \t \t ", "", ""),
+        )
+        for status in (200, 201, 204):
+            for line, title, author in cases:
+                with self.subTest(status=status, line=line):
+                    self.urlopen.reset_mock()
+                    response = self.urlopen.return_value.__enter__.return_value
+                    response.status = status
+                    response.read.return_value = b""
+                    self.assertEqual(self.sync.worddex_capture(line), "sent")
+                    self.urlopen.assert_called_once()
+                    request = self.urlopen.call_args.args[0]
+                    self.assertEqual(request.full_url, "https://worddex.invalid/api/capture")
+                    self.assertEqual(request.get_method(), "POST")
+                    self.assertEqual(request.get_header("Content-type"), "application/json")
+                    self.assertEqual(json.loads(request.data), {
+                        "word": "niño", "sourceType": "Book",
+                        "sourceTitle": title, "sourceAuthor": author,
+                    })
+                    response.read.assert_called_once_with()
+
+    def test_http_errors_retry_untrusted_or_temporary_failures_and_drop_final_rejections(self):
+        cases = (
+            (400, {}, b"bad request", "retry"),
+            (502, {}, b"No definition found", "retry"),
+            (503, {}, b"unavailable", "retry"),
+            (503, {"X-WordDex": "1"}, b"No definition found", "retry"),
+            (502, {"X-WordDex": "1"}, b"lookup service unavailable", "retry"),
+            (502, {"X-WordDex": "1"}, b'{"error": "No definition found for word"}', "drop"),
+            (400, {"X-WordDex": "1"}, b"bad request", "drop"),
+            (404, {"X-WordDex": "1"}, b"not found", "drop"),
+        )
+        for status, headers, body, expected in cases:
+            with self.subTest(status=status, headers=headers, body=body):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = urllib.error.HTTPError(
+                    "https://worddex.invalid/api/capture", status, "failure", headers, io.BytesIO(body))
+                with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+                    self.assertEqual(self.sync.worddex_capture("0\tword\tBook\tAuthor"), expected)
+                self.urlopen.assert_called_once()
+
+    def test_connection_errors_retry(self):
+        for error in (urllib.error.URLError("offline"), ConnectionRefusedError("refused"),
+                      TimeoutError("timed out"), OSError("connection lost")):
+            with self.subTest(error=error):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = error
+                self.assertEqual(self.sync.worddex_capture("0\tword"), "retry")
+                self.urlopen.assert_called_once()
+
+
+class WordDexSendTests(unittest.TestCase):
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+        self.capture = self.enterContext(mock.patch.object(self.sync, "worddex_capture"))
+
+    def test_blank_lines_are_ignored(self):
+        self.assertEqual(self.sync.worddex_send("\n \t \n\n"), (0, []))
+        self.capture.assert_not_called()
+
+    def test_sends_in_order_and_discards_drop_lines(self):
+        lines = ["0\tfirst", "invalid", "1\tsecond"]
+        self.capture.side_effect = ["sent", "drop", "sent"]
+        self.assertEqual(self.sync.worddex_send("\n" + "\n \t \n".join(lines) + "\n"), (2, []))
+        self.assertEqual(self.capture.call_args_list, [mock.call(line) for line in lines])
+
+    def test_retry_keeps_current_and_later_lines_without_more_capture_calls(self):
+        lines = ["0\tfirst", "invalid", "1\tsecond", "2\t third \t Book ", "bad"]
+        self.capture.side_effect = ["sent", "drop", "retry"]
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            self.assertEqual(self.sync.worddex_send("\n \n".join(lines) + "\n"), (1, lines[2:]))
+        self.assertEqual(self.capture.call_args_list, [mock.call(line) for line in lines[:3]])
+
+    def test_first_line_retry_keeps_every_nonblank_line(self):
+        lines = ["0\tfirst", "1\tsecond", "2\tthird"]
+        self.capture.side_effect = ["retry"]
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            self.assertEqual(self.sync.worddex_send("\n".join(lines)), (0, lines))
+        self.capture.assert_called_once_with(lines[0])
+
+
 class RepasoHookTests(unittest.TestCase):
     NOW = 1800000000
 
@@ -454,6 +657,7 @@ class RepasoHookTests(unittest.TestCase):
         url_patch = mock.patch.object(self.sync, "REPASO_URL", "https://repaso.invalid")
         url_patch.start()
         self.addCleanup(url_patch.stop)
+        self.enterContext(mock.patch.object(self.sync, "SOURCES", {"": "https://repaso.invalid"}))
 
     def midnight(self, day=0):
         return int(time.mktime((2026, 6, 15 + day, 0, 0, 0, 0, 0, -1)))
@@ -672,6 +876,212 @@ class RepasoHookTests(unittest.TestCase):
                 with self.assertRaises(type(failure)) as caught:
                     self.sync.lingua_import_grades("0\t42-r-3\tgood")
                 self.assertIs(caught.exception, failure)
+
+
+class MingalaHookTests(unittest.TestCase):
+    NOW = 1800000000
+
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+        self.sources = {"": "https://repaso.invalid", "my": "https://mingala.invalid"}
+        self.enterContext(mock.patch.object(self.sync, "SOURCES", self.sources))
+        self.request = self.enterContext(mock.patch.object(self.sync, "request"))
+        self.enterContext(mock.patch.object(self.sync.time, "time", return_value=self.NOW))
+
+    def test_source_prefix_and_card_ids(self):
+        self.assertEqual(self.sync.split_source("my59-p-2"), ("my", "59-p-2"))
+        self.assertEqual(self.sync.split_source("59-p-2"), ("", "59-p-2"))
+        card = {"type": "produce", "item_id": 59, "skill": "produce", "reps": 2}
+        self.assertEqual(self.sync.card_id(card, "my"), "my59-p-2")
+        self.assertEqual(self.sync.card_id(card), "59-p-2")
+        self.assertEqual(self.sync.card_id(dict(card, type="present"), "my"), "my59-n-0")
+        self.request.assert_not_called()
+
+    def test_grade_event_accepts_prefixed_id(self):
+        self.assertEqual(self.sync.grade_event("0\tmy59-p-2\tgood", self.NOW), {
+            "op": "grade", "item_id": 59, "skill": "produce", "reps": 2,
+            "grade": "got_it", "at": datetime.fromtimestamp(self.NOW).isoformat(),
+        })
+        self.request.assert_not_called()
+
+    def test_import_routes_each_source_and_reports_unknown_prefix(self):
+        self.request.side_effect = [b'{"results": [{}]}', b'{"results": [{}, {}]}']
+        text = "0\t12-r-3\tgood\n0\tmy59-p-2\tgood\n0\tzz5-r-1\tgood\n0\tmy60-r-0\tagain\n"
+        at = datetime.fromtimestamp(self.NOW).isoformat()
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(self.sync.lingua_import_grades(text), 3)
+        self.assertIn("1 unreadable", stderr.getvalue())
+        self.assertEqual(self.request.call_args_list, [
+            mock.call(self.sources[""], "POST", "/api/sync", json_body={"events": [
+                {"op": "grade", "item_id": 12, "skill": "recognize", "reps": 3, "grade": "got_it", "at": at},
+            ]}),
+            mock.call(self.sources["my"], "POST", "/api/sync", json_body={"events": [
+                {"op": "grade", "item_id": 59, "skill": "produce", "reps": 2, "grade": "got_it", "at": at},
+                {"op": "grade", "item_id": 60, "skill": "recognize", "reps": 0, "grade": "nope", "at": at},
+            ]}),
+        ])
+
+    def test_import_propagates_failure_from_either_server(self):
+        for index in (0, 1):
+            with self.subTest(server=index):
+                self.request.reset_mock()
+                failure = OSError("server offline")
+                self.request.side_effect = [b'{"results": [{}]}'] * index + [failure]
+                with self.assertRaises(OSError) as raised:
+                    self.sync.lingua_import_grades("0\t12-r-3\tgood\n0\tmy59-p-2\tgood\n")
+                self.assertIs(raised.exception, failure)
+                self.assertEqual([call.args[0] for call in self.request.call_args_list],
+                                 list(self.sources.values())[:index + 1])
+
+    def test_pool_requests_x4_horizon(self):
+        cards = [{"item_id": 59}]
+        self.request.return_value = json.dumps({"cards": cards}).encode()
+        self.assertEqual(self.sync._pool(self.sources["my"]), cards)
+        self.request.assert_called_once_with(
+            self.sources["my"], "GET", "/api/pool", query={"days": self.sync.HORIZON_DAYS, "client": "x4"})
+
+    def test_pool_retries_400_with_legacy_days_only(self):
+        base = self.sources["my"]
+        cards = [{"item_id": 59}]
+        self.request.side_effect = [urllib.error.HTTPError(base, 400, "old server", {}, None),
+                                    json.dumps({"cards": cards}).encode()]
+        self.assertEqual(self.sync._pool(base), cards)
+        self.assertEqual(self.request.call_args_list, [
+            mock.call(base, "GET", "/api/pool", query={"days": self.sync.HORIZON_DAYS, "client": "x4"}),
+            mock.call(base, "GET", "/api/pool", query={"days": 4}),
+        ])
+
+    def test_pool_other_http_errors_propagate_without_retry(self):
+        for code in (401, 404, 500):
+            with self.subTest(code=code):
+                self.request.reset_mock()
+                failure = urllib.error.HTTPError(self.sources["my"], code, "failure", {}, None)
+                self.request.side_effect = failure
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self.sync._pool(self.sources["my"])
+                self.assertIs(raised.exception, failure)
+                self.request.assert_called_once()
+
+    def test_pool_none_response_raises(self):
+        self.request.return_value = None
+        with self.assertRaises(OSError):
+            self.sync._pool(self.sources["my"])
+        self.request.assert_called_once()
+
+    def test_due_cards_merge_stably_by_day_and_append_reading(self):
+        common = {"type": "recognize", "skill": "recognize", "reps": 2,
+                  "display": "လွမ်းတယ်", "gloss": "I miss you"}
+        repaso = [dict(common, item_id=item, day=day, display="hola", gloss="hello")
+                  for item, day in ((12, 1), (13, 0), (14, 0))]
+        mingala = [dict(common, item_id=59, day=1, reading="a yan lwan deh"),
+                   dict(common, item_id=60, day=0),
+                   dict(common, item_id=61, day=0, reading="I miss you")]
+        self.request.side_effect = [json.dumps({"cards": cards}).encode() for cards in (repaso, mingala)]
+        cards = self.sync.lingua_due_cards()
+        self.assertEqual([card["card_id"] for card in cards],
+                         ["13-r-2", "14-r-2", "my60-r-2", "my61-r-2", "12-r-2", "my59-r-2"])
+        self.assertEqual([card["due"] for card in cards],
+                         [self.sync.local_midnight(day) for day in (0, 0, 0, 0, 1, 1)])
+        self.assertEqual([card["back"] for card in cards],
+                         ["hello", "hello", "I miss you", "I miss you", "hello", "I miss you (a yan lwan deh)"])
+        self.assertEqual([call.args[0] for call in self.request.call_args_list], list(self.sources.values()))
+
+
+class PictureTests(unittest.TestCase):
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+        self.enterContext(mock.patch.object(self.sync, "request", side_effect=AssertionError("Network forbidden")))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data_dir = Path(temp.name) / "data"
+
+    def test_picture_fields_render_deduplicate_and_preserve_latin(self):
+        if not Path(self.sync.PICTURE_FONT).is_file():
+            self.skipTest("Myanmar font missing")
+        text = "မင်္ဂလာ"
+        latin = {"front": "hola", "back": "hello", "hint": "greeting"}
+        cards = [{"front": text, "back": text, "hint": text},
+                 {"front": text, "back": "hello", "hint": "Latin hint"},
+                 dict(latin), {"front": "Latin \u1000", "back": "Latin \u109f", "hint": "hint"}]
+        pictures = self.sync.picture_fields(cards)
+        self.assertEqual(len(pictures), 5)
+        self.assertEqual(cards[0]["front"], cards[1]["front"])
+        self.assertNotEqual(cards[0]["front"], cards[0]["back"])
+        self.assertEqual(len(set(cards[0].values())), 3)
+        self.assertEqual(cards[1]["back"], "hello")
+        self.assertEqual(cards[1]["hint"], "Latin hint")
+        self.assertEqual(cards[2], latin)
+        for card, fields in ((cards[0], ("front", "back", "hint")),
+                             (cards[1], ("front",)), (cards[3], ("front", "back"))):
+            for field in fields:
+                with self.subTest(field=field, card=card):
+                    self.assertRegex(card[field], r"^img:[0-9a-f]{16}\.bmp$")
+                    self.assertIn(card[field][4:], pictures)
+        for name, data in pictures.items():
+            with self.subTest(name=name):
+                self.assertEqual(data[:2], b"BM")
+                self.assertEqual(struct.unpack_from("<H", data, 28)[0], 1)
+                width = struct.unpack_from("<i", data, 18)[0]
+                self.assertGreater(width, 0)
+                self.assertLessEqual(width, self.sync.PICTURE_WIDTH)
+
+    def test_push_pictures_rewrites_current_and_removes_only_stale_names(self):
+        write, remove, mkdir = mock.Mock(), mock.Mock(), mock.Mock()
+        manifest = self.data_dir / "x4-pictures.json"
+        first = {"b.bmp": b"BM-b", "a.bmp": b"BM-a"}
+        self.sync.push_pictures(first, write, remove, mkdir, self.data_dir)
+        mkdir.assert_called_once_with()
+        remove.assert_not_called()
+        self.assertEqual(write.call_args_list, [mock.call(name, data) for name, data in first.items()])
+        self.assertEqual(json.loads(manifest.read_text()), ["a.bmp", "b.bmp"])
+
+        write.reset_mock()
+        remove.reset_mock()
+        mkdir.reset_mock()
+        current = {"c.bmp": b"BM-c", "b.bmp": b"BM-b"}
+        operations = mock.Mock()
+        for name, callback in (("mkdir", mkdir), ("write", write), ("remove", remove)):
+            operations.attach_mock(callback, name)
+        with mock.patch.object(Path, "write_text", autospec=True, side_effect=Path.write_text) as save:
+            operations.attach_mock(save, "save")
+            self.sync.push_pictures(current, write, remove, mkdir, self.data_dir)
+        self.assertEqual(operations.mock_calls, [
+            mock.call.mkdir(),
+            *[mock.call.write(name, data) for name, data in current.items()],
+            mock.call.remove(f"{self.sync.IMG_DIR}/a.bmp"),
+            mock.call.save(manifest, json.dumps(["b.bmp", "c.bmp"])),
+        ])
+        mkdir.assert_called_once_with()
+        remove.assert_called_once_with(f"{self.sync.IMG_DIR}/a.bmp")
+        self.assertEqual(write.call_args_list, [mock.call(name, data) for name, data in current.items()])
+        self.assertEqual(json.loads(manifest.read_text()), ["b.bmp", "c.bmp"])
+
+        write.reset_mock()
+        remove.reset_mock()
+        mkdir.reset_mock()
+        self.sync.push_pictures({}, write, remove, mkdir, self.data_dir)
+        mkdir.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(remove.call_args_list, [mock.call(f"{self.sync.IMG_DIR}/{name}")
+                                                for name in ("b.bmp", "c.bmp")])
+        self.assertEqual(json.loads(manifest.read_text()), [])
+
+    def test_push_pictures_unreadable_manifest_is_empty(self):
+        manifest = self.data_dir / "x4-pictures.json"
+        self.data_dir.mkdir()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                write, remove, mkdir = mock.Mock(), mock.Mock(), mock.Mock()
+                manifest.write_text("{invalid JSON")
+                if unreadable:
+                    with mock.patch.object(Path, "read_text", side_effect=OSError("unreadable")):
+                        self.sync.push_pictures({"a.bmp": b"BM-a"}, write, remove, mkdir, self.data_dir)
+                else:
+                    self.sync.push_pictures({"a.bmp": b"BM-a"}, write, remove, mkdir, self.data_dir)
+                remove.assert_not_called()
+                mkdir.assert_called_once_with()
+                write.assert_called_once_with("a.bmp", b"BM-a")
+                self.assertEqual(json.loads(manifest.read_text()), ["a.bmp"])
 
 
 if __name__ == "__main__":

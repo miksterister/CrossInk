@@ -16,9 +16,16 @@
 // rounds of ROUND_SIZE, and "again" cards repeat at the end of the round and
 // once more on the next day (/review/again.bin). Without a clock, or with an
 // undated deck, the whole deck is "today".
+//
+// Two decks: Spanish (Repaso) in /review and Burmese (Mingala) in /review/my, each
+// with its own due.tsv, state.bin and again.bin; grades from both go to
+// /review/grades.tsv (the Mac routes them by card id). With both present, Review
+// opens on a pick screen.
 class ReviewActivity final : public Activity {
  public:
   static constexpr char DUE_PATH[] = "/review/due.tsv";
+  static constexpr char BURMESE_DUE_PATH[] = "/review/my/due.tsv";
+  static bool hasDeck() { return Storage.exists(DUE_PATH) || Storage.exists(BURMESE_DUE_PATH); }
   static constexpr uint32_t ROUND_SIZE = 12;  // today's cards are worked through in rounds of this many
   static constexpr uint32_t MAX_CARRY = 64;   // "again" cards remembered for the next day
 
@@ -30,8 +37,9 @@ class ReviewActivity final : public Activity {
   void render(RenderLock&&) override;
 
  private:
-  enum class State { Front, Back, RoundDone, DoneToday, Done, NoDeck, SdError };
+  enum class State { Pick, Front, Back, RoundDone, DoneToday, Done, NoDeck, SdError };
 
+  void useDeck(const char* dir);
   void openDeck();
   void loadNext();
   bool grade(bool good);
@@ -68,5 +76,8 @@ class ReviewActivity final : public Activity {
   uint32_t repeatCount = 0;
   uint32_t repeatIndex = 0;
 
+  char duePath[24] = "";  // the open deck's files (useDeck)
+  char statePath[24] = "";
+  char againPath[24] = "";
   char errorDetail[48] = "";
 };

@@ -19,8 +19,10 @@
 
 #include "../settings/DictionarySelectActivity.h"
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "Memory.h"
+#include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
 #include "components/UITheme.h"
 #if CROSSINK_APP_CAP_TOUCH
@@ -33,6 +35,7 @@
 #include "util/IpaUtils.h"
 #include "util/LookupHistory.h"
 #include "util/TextPool.h"
+#include "util/WordDexQueue.h"
 
 namespace {
 Rect dictionaryHeaderRect(const GfxRenderer& renderer, const int contentX, const int gutterWidth,
@@ -1418,6 +1421,23 @@ void DictionaryDefinitionActivity::loop() {
     return;
   }
 
+  // Right: save this headword for WordDex; the USB sync sends it with the open book's title.
+  if (showLookupButton && !savedToWordDex_ && !controller.hasFailureFeedback() &&
+      mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+    const char* title = "";
+    const char* author = "";
+    for (const auto& book : RECENT_BOOKS.getBooks()) {
+      if (book.path == APP_STATE.openEpubPath) {
+        title = book.title.c_str();
+        author = book.author.c_str();
+        break;
+      }
+    }
+    savedToWordDex_ = WordDexQueue::add(headword.c_str(), title, author);
+    requestUpdate();
+    return;
+  }
+
 #if CROSSINK_APP_CAP_TOUCH
   if (showLookupButton && mappedInput.hasTouch() && mappedInput.wasLeftEdgeGesture()) {
     setResult(ActivityResult{});
@@ -1780,7 +1800,9 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // Button hints
   const char* btn2 = inlineFailureFeedback ? tr(STR_DONE) : (showLookupButton ? tr(STR_LOOKUP_SHORT) : "");
   const char* btn3 = showLookupButton ? tr(STR_DICT_SWITCH) : "";
-  const char* btn4 = nullptr;
+  const char* btn4 = showLookupButton && !inlineFailureFeedback
+                         ? (savedToWordDex_ ? tr(STR_WORDDEX_SAVED) : tr(STR_WORDDEX_SAVE))
+                         : nullptr;
   const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), btn2, btn3, btn4);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   wordSelectHintsVisible_ = false;

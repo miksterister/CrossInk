@@ -1,5 +1,6 @@
 #include "ReviewActivity.h"
 
+#include <Bitmap.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -16,8 +17,8 @@
 
 namespace {
 constexpr char GRADES_PATH[] = "/review/grades.tsv";
-constexpr char STATE_PATH[] = "/review/state.bin";
-constexpr char AGAIN_PATH[] = "/review/again.bin";
+constexpr char SPANISH_DIR[] = "/review";
+constexpr char BURMESE_DIR[] = "/review/my";
 constexpr int FRONT_MAX_LINES = 4;
 constexpr int HINT_MAX_LINES = 2;
 constexpr int BACK_MAX_LINES = 8;
@@ -34,10 +35,10 @@ void putLe32(uint8_t* b, uint32_t v) {
 
 // state.bin: offset [, dayKey, roundBase] as u32 LE. The 4-byte form is the
 // pre-dated-deck file; its missing fields read as 0.
-bool readSavedState(uint32_t& offset, uint32_t& key, uint32_t& base) {
+bool readSavedState(const char* path, uint32_t& offset, uint32_t& key, uint32_t& base) {
   offset = key = base = 0;
   HalFile f;
-  if (!Storage.openFileForRead("REVIEW", STATE_PATH, f)) return false;
+  if (!Storage.openFileForRead("REVIEW", path, f)) return false;
   uint8_t b[12] = {};
   const int n = f.read(b, sizeof(b));
   f.close();
@@ -50,9 +51,9 @@ bool readSavedState(uint32_t& offset, uint32_t& key, uint32_t& base) {
   return true;
 }
 
-bool writeSavedState(uint32_t offset, uint32_t key, uint32_t base) {
+bool writeSavedState(const char* path, uint32_t offset, uint32_t key, uint32_t base) {
   HalFile f;
-  if (!Storage.openFileForWrite("REVIEW", STATE_PATH, f)) return false;
+  if (!Storage.openFileForWrite("REVIEW", path, f)) return false;
   uint8_t b[12];
   putLe32(b, offset);
   putLe32(b + 4, key);
@@ -148,6 +149,37 @@ int drawWrapped(const GfxRenderer& renderer, int fontId, int y, const char* text
   }
   return y;
 }
+
+// A field "img:<name>" is a picture of the text, drawn by the Mac sync for scripts these fonts
+// can't show (Burmese): /review/img/<name>, a BMP. Draws it centred at y when `draw`; returns
+// its height (0 if the file is missing or unreadable, so the card just shows nothing there).
+constexpr char IMG_PREFIX[] = "img:";
+bool isPicture(const char* field) { return strncmp(field, IMG_PREFIX, sizeof(IMG_PREFIX) - 1) == 0; }
+
+int drawPicture(const GfxRenderer& renderer, int y, const char* field, int maxWidth, bool draw) {
+  char path[64];
+  snprintf(path, sizeof(path), "/review/img/%s", field + sizeof(IMG_PREFIX) - 1);
+  HalFile file;
+  if (!Storage.openFileForRead("REVIEW", path, file)) return 0;
+  Bitmap bitmap(file);
+  int height = 0;
+  if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+    const int width = std::min(bitmap.getWidth(), maxWidth);
+    height = bitmap.getHeight() * width / std::max(bitmap.getWidth(), 1);  // drawBitmap scales a wide one down
+    if (draw) renderer.drawBitmap(bitmap, (renderer.getScreenWidth() - width) / 2, y, maxWidth, 0);
+  } else {
+    LOG_ERR("REVIEW", "Bad picture %s", path);
+  }
+  file.close();
+  return height;
+}
+
+// A card field: a picture, or up to maxLines of wrapped text. Returns the y below it.
+int drawField(const GfxRenderer& renderer, int fontId, int y, const char* text, int maxWidth, int maxLines,
+              EpdFontFamily::Style style = EpdFontFamily::REGULAR) {
+  if (isPicture(text)) return y + drawPicture(renderer, y, text, maxWidth, true);
+  return drawWrapped(renderer, fontId, y, text, maxWidth, maxLines, style);
+}
 }  // namespace
 
 int ReviewActivity::readDueByte(void* ctx) { return static_cast<ReviewActivity*>(ctx)->dueFile.read(); }
@@ -155,8 +187,20 @@ int ReviewActivity::readDueByte(void* ctx) { return static_cast<ReviewActivity*>
 void ReviewActivity::onEnter() {
   Activity::onEnter();
   reviewed = 0;
-  openDeck();
+  const bool spanish = Storage.exists(DUE_PATH);
+  if (spanish && Storage.exists(BURMESE_DUE_PATH)) {
+    state = State::Pick;
+  } else {
+    useDeck(spanish ? SPANISH_DIR : BURMESE_DIR);
+    openDeck();
+  }
   requestUpdate();
+}
+
+void ReviewActivity::useDeck(const char* dir) {
+  snprintf(duePath, sizeof(duePath), "%s/due.tsv", dir);
+  snprintf(statePath, sizeof(statePath), "%s/state.bin", dir);
+  snprintf(againPath, sizeof(againPath), "%s/again.bin", dir);
 }
 
 void ReviewActivity::onExit() {
@@ -173,31 +217,31 @@ void ReviewActivity::fail(const char* detail) {
 void ReviewActivity::openDeck() {
   roundAgainCount = carryCount = 0;
   repeatList = nullptr;
-  if (!Storage.exists(DUE_PATH)) {
-    snprintf(errorDetail, sizeof(errorDetail), "%s", DUE_PATH);
+  if (!Storage.exists(duePath)) {
+    snprintf(errorDetail, sizeof(errorDetail), "%s", duePath);
     state = State::NoDeck;
     return;
   }
-  if (!Storage.openFileForRead("REVIEW", DUE_PATH, dueFile)) return fail("cannot open due.tsv");
+  if (!Storage.openFileForRead("REVIEW", duePath, dueFile)) return fail("cannot open due.tsv");
   dueSize = dueFile.fileSize();
   now = trustedtime::trustedNow();
 
   uint32_t storedKey = 0;
-  readSavedState(savedOffset, storedKey, roundBase);
+  readSavedState(statePath, savedOffset, storedKey, roundBase);
   if (savedOffset > dueSize) savedOffset = storedKey = roundBase = 0;  // a different deck: start over
   const DeckScan scan = scanDeck(dueFile, savedOffset, now);
   doneLines = scan.before;
   dayKey = scan.dayKey;
   if (storedKey != dayKey || roundBase > doneLines) {
     roundBase = doneLines;  // a new day: its rounds start here
-    if (!writeSavedState(savedOffset, dayKey, roundBase)) LOG_ERR("REVIEW", "cannot write state.bin");
+    if (!writeSavedState(statePath, savedOffset, dayKey, roundBase)) LOG_ERR("REVIEW", "cannot write state.bin");
   }
   todayTotal = (doneLines - roundBase) + scan.dueLeft;
   tomorrow = scan.tomorrow;
 
   // Yesterday's "again" cards come first, once.
   HalFile f;
-  if (now != 0 && Storage.openFileForRead("REVIEW", AGAIN_PATH, f)) {
+  if (now != 0 && Storage.openFileForRead("REVIEW", againPath, f)) {
     uint8_t b[4];
     const bool hasKey = f.read(b, sizeof(b)) == static_cast<int>(sizeof(b));
     const bool earlierDay = !hasKey || le32(b) != dayKey;  // today's file keeps collecting
@@ -206,7 +250,7 @@ void ReviewActivity::openDeck() {
       if (off < savedOffset) carry[carryCount++] = off;  // only cards already passed
     }
     f.close();
-    if (earlierDay) Storage.remove(AGAIN_PATH);
+    if (earlierDay) Storage.remove(againPath);
   }
 
   LOG_INF("REVIEW", "deck %lu bytes, resume at %lu, today %lu (done %lu), tomorrow %lu, carry %lu, clock %s",
@@ -254,7 +298,7 @@ bool ReviewActivity::grade(bool good) {
   }
 
   const uint32_t start = reader.lineStart();
-  if (!writeSavedState(reader.lineEnd(), dayKey, roundBase)) {
+  if (!writeSavedState(statePath, reader.lineEnd(), dayKey, roundBase)) {
     fail("cannot write state.bin");
     return false;
   }
@@ -318,15 +362,15 @@ void ReviewActivity::rememberForTomorrow(uint32_t offset) {
   if (now == 0) return;  // no clock, no "tomorrow"
   bool fresh = true;
   HalFile probe;
-  if (Storage.openFileForRead("REVIEW", AGAIN_PATH, probe)) {
+  if (Storage.openFileForRead("REVIEW", againPath, probe)) {
     uint8_t b[4];
     const size_t size = probe.fileSize();
     fresh = probe.read(b, sizeof(b)) != static_cast<int>(sizeof(b)) || le32(b) != dayKey;
     probe.close();
     if (!fresh && size >= 4 + 4 * MAX_CARRY) return;  // full
-    if (fresh) Storage.remove(AGAIN_PATH);
+    if (fresh) Storage.remove(againPath);
   }
-  HalFile f = Storage.open(AGAIN_PATH, O_WRONLY | O_CREAT | O_AT_END);
+  HalFile f = Storage.open(againPath, O_WRONLY | O_CREAT | O_AT_END);
   if (!f) {
     LOG_ERR("REVIEW", "cannot write again.bin");
     return;
@@ -341,6 +385,24 @@ void ReviewActivity::rememberForTomorrow(uint32_t offset) {
 
 void ReviewActivity::loop() {
   using Button = MappedInputManager::Button;
+
+  if (state == State::Pick) {
+    if (mappedInput.wasPressed(Button::Back)) {
+      finishAfterBackPress();
+      return;
+    }
+    const bool spanish = mappedInput.wasReleased(Button::Left) || mappedInput.wasReleased(Button::PageBack);
+    const bool burmese = mappedInput.wasReleased(Button::Right) || mappedInput.wasReleased(Button::PageForward);
+    if (spanish || burmese) {
+      {
+        RenderLock lock(*this);
+        useDeck(spanish ? SPANISH_DIR : BURMESE_DIR);
+        openDeck();
+      }
+      requestUpdate();
+    }
+    return;
+  }
 
   if (state == State::Front || state == State::Back) {
     if (mappedInput.wasPressed(Button::Back)) {
@@ -413,19 +475,22 @@ void ReviewActivity::render(RenderLock&&) {
 
   if (state == State::Front || state == State::Back) {
     const int frontHeight =
-        renderer.getLineHeight(UI_12_FONT_ID) *
-        static_cast<int>(
-            renderer.wrappedText(UI_12_FONT_ID, card.front, textWidth, FRONT_MAX_LINES, EpdFontFamily::BOLD).size());
+        isPicture(card.front)
+            ? drawPicture(renderer, 0, card.front, textWidth, false)
+            : renderer.getLineHeight(UI_12_FONT_ID) *
+                  static_cast<int>(
+                      renderer.wrappedText(UI_12_FONT_ID, card.front, textWidth, FRONT_MAX_LINES, EpdFontFamily::BOLD)
+                          .size());
     int y = state == State::Front ? std::max(metrics.topPadding, (bottom - frontHeight) / 2)
                                   : metrics.topPadding + metrics.headerHeight / 2;
-    y = drawWrapped(renderer, UI_12_FONT_ID, y, card.front, textWidth, FRONT_MAX_LINES, EpdFontFamily::BOLD);
+    y = drawField(renderer, UI_12_FONT_ID, y, card.front, textWidth, FRONT_MAX_LINES, EpdFontFamily::BOLD);
     if (*card.hint) {
-      y = drawWrapped(renderer, SMALL_FONT_ID, y + metrics.verticalSpacing, card.hint, textWidth, HINT_MAX_LINES);
+      y = drawField(renderer, SMALL_FONT_ID, y + metrics.verticalSpacing, card.hint, textWidth, HINT_MAX_LINES);
     }
     if (state == State::Back) {
       y += metrics.verticalSpacing;
       renderer.drawLine(metrics.contentSidePadding, y, pageWidth - metrics.contentSidePadding, y);
-      drawWrapped(renderer, UI_10_FONT_ID, y + metrics.verticalSpacing * 2, card.back, textWidth, BACK_MAX_LINES);
+      drawField(renderer, UI_10_FONT_ID, y + metrics.verticalSpacing * 2, card.back, textWidth, BACK_MAX_LINES);
     }
 
     if (repeatList) {
@@ -444,6 +509,14 @@ void ReviewActivity::render(RenderLock&&) {
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else {
     const int mid = bottom / 2;
+    if (state == State::Pick) {
+      renderer.drawCenteredText(UI_12_FONT_ID, mid, tr(STR_REVIEW_PICK), true, EpdFontFamily::BOLD);
+      const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", tr(STR_REVIEW_SPANISH),
+                                                tr(STR_REVIEW_BURMESE));
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+      renderer.displayBuffer();
+      return;
+    }
     if (state == State::RoundDone) {
       snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_DONE_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE),
                rounds);

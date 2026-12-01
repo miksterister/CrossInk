@@ -151,6 +151,7 @@ class DictionaryDefinitionActivity final : public Activity {
   bool definitionIsHtml_ = false;
   bool definitionHtmlNeedsPlainFallback_ = false;
   bool definitionReadFailed_ = false;
+  bool savedToWordDex_ = false;  // Right saved this headword for WordDex (util/WordDexQueue)
   // Kept per lookup so a failed SD-font prewarm can use the matching built-in
   // reader font without changing the user's selected font setting.
   int definitionFontId_ = 0;

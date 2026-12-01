@@ -52,8 +52,17 @@ def notify(text: str):
     subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
 
 
-def tick(port_finder=find_x4, sync=None, state_path: pathlib.Path = STATE, say=notify) -> str:
-    """One launchd run. Returns what happened: absent, done, synced, not_home or failed."""
+def flashing() -> bool:
+    """A firmware upload (esptool, via pio) owns the serial port: sending sync commands
+    into it would break the flash."""
+    return subprocess.run(["pgrep", "-f", "esptool"], capture_output=True).returncode == 0
+
+
+def tick(port_finder=find_x4, sync=None, state_path: pathlib.Path = STATE, say=notify,
+         is_flashing=flashing) -> str:
+    """One launchd run. Returns what happened: absent, flashing, done, synced, not_home or failed."""
+    if is_flashing():
+        return "flashing"
     state = load_state(state_path)
     port = port_finder()
     if port is None:
@@ -67,11 +76,11 @@ def tick(port_finder=find_x4, sync=None, state_path: pathlib.Path = STATE, say=n
         if sync is None:
             dev = x4_usb.X4Usb(port)
             try:
-                grades, cards = x4_sync.run_usb(dev)
+                grades, cards, words = x4_sync.run_usb(dev)
             finally:
                 dev.close()
         else:
-            grades, cards = sync(port)
+            grades, cards, words = sync(port)
     except Exception as e:   # noqa: BLE001 — every failure must reach a notification
         if "not_on_home" in str(e):
             if not state.get("told_home"):
@@ -84,7 +93,8 @@ def tick(port_finder=find_x4, sync=None, state_path: pathlib.Path = STATE, say=n
         return "failed"
 
     save_state(state_path, {"synced": True, "at": int(time.time())})
-    say(f"Synced: {grades} grades in, {cards} cards out. You can unplug.")
+    extra = f", {words} words to WordDex" if words else ""
+    say(f"Synced: {grades} grades in, {cards} cards out{extra}. You can unplug.")
     return "synced"
 
 

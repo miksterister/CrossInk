@@ -218,6 +218,8 @@ class SyncTests(OfflineTest):
         self.data_dir = Path(temp.name)
         self.dev = mock.Mock(spec=["set_clock", "read", "remove", "mkdir", "write"])
         self.dev.set_clock.return_value = "OK"
+        self.files = {}
+        self.dev.read.side_effect = self.files.get
         self.now = 1800000000.75
         self.enterContext(mock.patch("x4_sync.time.time", return_value=self.now))
         self.importer = self.enterContext(mock.patch("x4_sync.lingua_import_grades"))
@@ -228,7 +230,7 @@ class SyncTests(OfflineTest):
             with self.subTest(grades=grades), tempfile.TemporaryDirectory() as directory:
                 data_dir = Path(directory) / "backup"
                 self.dev.reset_mock()
-                self.dev.read.return_value = grades
+                self.files["/review/grades.tsv"] = grades
                 cards = [{"card_id": "2-r-0", "front": "niño", "back": "child", "hint": ""}]
                 self.due.return_value = cards
 
@@ -241,36 +243,43 @@ class SyncTests(OfflineTest):
                     return 7
 
                 self.importer.side_effect = import_grades
-                self.assertEqual(x4_sync.run_usb(self.dev, data_dir), (7, 1))
+                self.assertEqual(x4_sync.run_usb(self.dev, data_dir), (7, 1, 0))
                 self.assertEqual(self.dev.mock_calls, [
                     mock.call.set_clock(int(self.now)),
                     mock.call.read("/review/grades.tsv"),
                     mock.call.remove("/review/grades.tsv"),
-                    mock.call.remove("/review/due.tsv"),
+                    mock.call.read(x4_sync.WORDDEX_PATH),
+                    mock.call.mkdir("/review"),
                     mock.call.remove("/review/state.bin"),
                     mock.call.remove("/review/again.bin"),
                     mock.call.mkdir("/review"),
                     mock.call.write("/review/due.tsv", x4_sync.due_tsv(cards)),
+                    mock.call.remove("/review/my/state.bin"),
+                    mock.call.remove("/review/my/again.bin"),
+                    mock.call.remove("/review/my/due.tsv"),
                 ])
 
     def test_clock_warning_for_every_non_ok_reply_continues_sync(self):
         cards = [{"card_id": "1-r-0", "front": "hola", "back": "hello", "due": 1800000000}]
-        self.dev.read.return_value = None
         self.due.return_value = cards
         for reply in ("OK", "ERR:clock_rejected", "ERR:unknown_cmd", "READY", "", None):
             with self.subTest(reply=reply):
                 self.dev.reset_mock()
                 self.dev.set_clock.return_value = reply
                 with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
-                    self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 1))
+                    self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 1, 0))
                 self.assertEqual(self.dev.mock_calls, [
                     mock.call.set_clock(int(self.now)),
                     mock.call.read("/review/grades.tsv"),
-                    mock.call.remove("/review/due.tsv"),
+                    mock.call.read(x4_sync.WORDDEX_PATH),
+                    mock.call.mkdir("/review"),
                     mock.call.remove("/review/state.bin"),
                     mock.call.remove("/review/again.bin"),
                     mock.call.mkdir("/review"),
                     mock.call.write("/review/due.tsv", x4_sync.due_tsv(cards)),
+                    mock.call.remove("/review/my/state.bin"),
+                    mock.call.remove("/review/my/again.bin"),
+                    mock.call.remove("/review/my/due.tsv"),
                 ])
                 if reply == "OK":
                     self.assertEqual(stderr.getvalue(), "")
@@ -280,7 +289,7 @@ class SyncTests(OfflineTest):
 
     def test_import_failure_preserves_device_and_backup(self):
         grades = b"0\t1-r-0\tagain\n"
-        self.dev.read.return_value = grades
+        self.files["/review/grades.tsv"] = grades
         failure = RuntimeError("import failed")
         self.importer.side_effect = failure
         with self.assertRaises(RuntimeError) as raised:
@@ -293,19 +302,151 @@ class SyncTests(OfflineTest):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), grades)
 
+    def test_burmese_pictures_are_written_before_due_deck(self):
+        self.due.return_value = [
+            {"card_id": "my59-r-2", "front": "မင်္ဂလာ", "back": "hello", "hint": "မြန်မာ"},
+            {"card_id": "12-r-3", "front": "hola", "back": "hello", "hint": ""},
+        ]
+        with mock.patch("x4_sync.render_picture", return_value=b"BM-fake") as render:
+            self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 2, 0))
+        self.assertEqual(render.call_args_list, [
+            mock.call("မင်္ဂလာ", x4_sync.PICTURE_SIZES["front"]),
+            mock.call("မြန်မာ", x4_sync.PICTURE_SIZES["hint"]),
+        ])
+        writes = self.dev.write.call_args_list
+        self.assertEqual(len(writes), 4)
+        self.assertEqual(writes[-2].args[0], "/review/due.tsv")
+        self.assertEqual(writes[-1].args[0], "/review/my/due.tsv")
+        deck = writes[-1].args[1].decode("utf-8").splitlines()
+        burmese = deck[0].split("\t")
+        self.assertEqual(burmese[0], "my59-r-2")
+        self.assertTrue(burmese[1].startswith("img:"))
+        self.assertTrue(burmese[3].startswith("img:"))
+        self.assertEqual(len(deck), 1)
+        self.assertEqual(writes[-2].args[1], b"12-r-3\thola\thello\t\n")
+        self.assertEqual(writes[:-2], [mock.call(f"/review/img/{field[4:]}", b"BM-fake")
+                                     for field in (burmese[1], burmese[3])])
+        self.assertIn(mock.call.mkdir(x4_sync.IMG_DIR), self.dev.mock_calls)
+        self.assertNotIn(mock.call("/review/due.tsv"), self.dev.remove.call_args_list)
+        self.assertNotIn(mock.call("/review/my/due.tsv"), self.dev.remove.call_args_list)
+        self.assertEqual(self.dev.mock_calls[3:], [
+            mock.call.mkdir("/review"),
+            mock.call.mkdir(x4_sync.IMG_DIR),
+            *[mock.call.write(*call.args) for call in writes[:-2]],
+            mock.call.remove("/review/state.bin"),
+            mock.call.remove("/review/again.bin"),
+            mock.call.mkdir("/review"),
+            mock.call.write(*writes[-2].args),
+            mock.call.remove("/review/my/state.bin"),
+            mock.call.remove("/review/my/again.bin"),
+            mock.call.mkdir("/review/my"),
+            mock.call.write(*writes[-1].args),
+        ])
+
     def test_missing_grades_and_zero_cards_only_clear_old_deck(self):
-        self.dev.read.return_value = None
-        self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 0))
+        with mock.patch("x4_sync.worddex_send") as send:
+            self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 0, 0))
+        send.assert_not_called()
         self.importer.assert_not_called()
         self.due.assert_called_once_with()
-        self.assertEqual(list(self.data_dir.iterdir()), [])
+        self.assertEqual(list(self.data_dir.iterdir()), [self.data_dir / "x4-pictures.json"])
+        self.assertEqual((self.data_dir / "x4-pictures.json").read_text(), "[]")
         self.assertEqual(self.dev.mock_calls, [
             mock.call.set_clock(int(self.now)),
             mock.call.read("/review/grades.tsv"),
-            mock.call.remove("/review/due.tsv"),
+            mock.call.read(x4_sync.WORDDEX_PATH),
             mock.call.remove("/review/state.bin"),
             mock.call.remove("/review/again.bin"),
+            mock.call.remove("/review/due.tsv"),
+            mock.call.remove("/review/my/state.bin"),
+            mock.call.remove("/review/my/again.bin"),
+            mock.call.remove("/review/my/due.tsv"),
         ])
+
+    def test_only_mingala_cards_remove_repaso_deck_and_write_mingala(self):
+        cards = [{"card_id": "my59-r-2", "front": "hello", "back": "greeting", "hint": ""}]
+        self.due.return_value = cards
+        self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 1, 0))
+        self.assertEqual(self.dev.mock_calls, [
+            mock.call.set_clock(int(self.now)),
+            mock.call.read("/review/grades.tsv"),
+            mock.call.read(x4_sync.WORDDEX_PATH),
+            mock.call.mkdir("/review"),
+            mock.call.remove("/review/state.bin"),
+            mock.call.remove("/review/again.bin"),
+            mock.call.remove("/review/due.tsv"),
+            mock.call.remove("/review/my/state.bin"),
+            mock.call.remove("/review/my/again.bin"),
+            mock.call.mkdir("/review/my"),
+            mock.call.write("/review/my/due.tsv", b"my59-r-2\thello\tgreeting\t\n"),
+        ])
+
+    def test_worddex_backup_and_rewrite_only_kept_line_before_due_cards(self):
+        lines = ["0\thola\tBook\tAuthor", "1\tniño\tBook\tAuthor", "2\tadiós\tBook\tAuthor"]
+        words = ("\n".join(lines) + "\n").encode()
+        self.files[x4_sync.WORDDEX_PATH] = words
+        self.files["/review/grades.tsv"] = b"0\t1-r-0\tgood\n"
+        self.importer.return_value = 1
+
+        def send(text):
+            backups = list(self.data_dir.glob("worddex-*.tsv"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), words)
+            self.assertEqual(text, words.decode())
+            self.importer.assert_called_once_with("0\t1-r-0\tgood\n")
+            self.assertEqual(self.dev.mock_calls, [
+                mock.call.set_clock(int(self.now)),
+                mock.call.read("/review/grades.tsv"),
+                mock.call.remove("/review/grades.tsv"),
+                mock.call.read(x4_sync.WORDDEX_PATH),
+            ])
+            self.due.assert_not_called()
+            return 2, [lines[2]]
+
+        def due():
+            self.dev.write.assert_called_once_with(x4_sync.WORDDEX_PATH, (lines[2] + "\n").encode())
+            return []
+
+        self.due.side_effect = due
+        with mock.patch("x4_sync.worddex_send", side_effect=send) as sender:
+            self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (1, 0, 2))
+        sender.assert_called_once_with(words.decode())
+        self.assertEqual(self.dev.mock_calls, [
+            mock.call.set_clock(int(self.now)),
+            mock.call.read("/review/grades.tsv"),
+            mock.call.remove("/review/grades.tsv"),
+            mock.call.read(x4_sync.WORDDEX_PATH),
+            mock.call.remove(x4_sync.WORDDEX_PATH),
+            mock.call.mkdir("/review"),
+            mock.call.write(x4_sync.WORDDEX_PATH, (lines[2] + "\n").encode()),
+            mock.call.remove("/review/state.bin"),
+            mock.call.remove("/review/again.bin"),
+            mock.call.remove("/review/due.tsv"),
+            mock.call.remove("/review/my/state.bin"),
+            mock.call.remove("/review/my/again.bin"),
+            mock.call.remove("/review/my/due.tsv"),
+        ])
+
+    def test_worddex_all_sent_removes_file_without_rewriting(self):
+        words = b"0\tone\tBook\tAuthor\n1\ttwo\tBook\tAuthor\n2\tthree\tBook\tAuthor\n"
+        self.files[x4_sync.WORDDEX_PATH] = words
+        with mock.patch("x4_sync.worddex_send", return_value=(3, [])) as send:
+            self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 0, 3))
+        send.assert_called_once_with(words.decode())
+        backups = list(self.data_dir.glob("worddex-*.tsv"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), words)
+        self.assertEqual(self.dev.remove.call_args_list, [
+            mock.call(x4_sync.WORDDEX_PATH),
+            mock.call("/review/state.bin"),
+            mock.call("/review/again.bin"),
+            mock.call("/review/due.tsv"),
+            mock.call("/review/my/state.bin"),
+            mock.call("/review/my/again.bin"),
+            mock.call("/review/my/due.tsv"),
+        ])
+        self.dev.mkdir.assert_not_called()
+        self.dev.write.assert_not_called()
 
 
 if __name__ == "__main__":

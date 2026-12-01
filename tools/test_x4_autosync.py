@@ -18,7 +18,7 @@ class TickTests(unittest.TestCase):
         self.state_path = Path(temporary.name) / "autosync.json"
         self.port = "/dev/cu.fake-x4"
         self.port_finder = Mock(return_value=self.port)
-        self.sync = Mock(return_value=(17, 29))
+        self.sync = Mock(return_value=(17, 29, 0))
         self.say = Mock()
         # Fail immediately if a test ever escapes its injected dependencies.
         for target in ("x4_autosync.x4_usb.X4Usb", "x4_autosync.subprocess.run"):
@@ -32,7 +32,16 @@ class TickTests(unittest.TestCase):
             sync=self.sync,
             state_path=self.state_path,
             say=self.say,
+            is_flashing=lambda: False,
         )
+
+    def test_flashing_skips_without_touching_the_port_or_state(self):
+        self.write_state({"told_home": True})
+        finder = Mock(side_effect=AssertionError("port opened while flashing"))
+        result = x4_autosync.tick(port_finder=finder, sync=self.sync, state_path=self.state_path,
+                                  say=self.say, is_flashing=lambda: True)
+        self.assertEqual(result, "flashing")
+        self.assertEqual(x4_autosync.load_state(self.state_path), {"told_home": True})
 
     def write_state(self, state):
         self.state_path.write_text(json.dumps(state))
@@ -79,13 +88,29 @@ class TickTests(unittest.TestCase):
         self.sync.assert_called_once_with(self.port)
         self.assertEqual(self.read_state(), {"synced": True, "at": 1700000000})
         self.assertIs(type(self.read_state()["at"]), int)
-        self.say.assert_called_once()
-        message = self.say.call_args.args[0]
-        self.assertIn("17", message)
-        self.assertIn("29", message)
+        self.say.assert_called_once_with("Synced: 17 grades in, 29 cards out. You can unplug.")
         self.assertEqual(self.tick(), "done")
         self.sync.assert_called_once_with(self.port)
         self.say.assert_called_once()
+
+    def test_success_announces_words_sent_to_worddex(self):
+        self.sync.return_value = (17, 29, 3)
+        self.assertEqual(self.tick(), "synced")
+        self.sync.assert_called_once_with(self.port)
+        self.assertTrue(self.read_state()["synced"])
+        self.say.assert_called_once_with(
+            "Synced: 17 grades in, 29 cards out, 3 words to WordDex. You can unplug.")
+
+    def test_default_sync_announces_worddex_count_and_closes_device(self):
+        with patch("x4_autosync.x4_usb.X4Usb") as device, \
+                patch("x4_autosync.x4_sync.run_usb", return_value=(2, 5, 4)) as sync:
+            self.assertEqual(x4_autosync.tick(
+                port_finder=self.port_finder, state_path=self.state_path, say=self.say, is_flashing=lambda: False), "synced")
+        device.assert_called_once_with(self.port)
+        sync.assert_called_once_with(device.return_value)
+        device.return_value.close.assert_called_once_with()
+        self.say.assert_called_once_with(
+            "Synced: 2 grades in, 5 cards out, 4 words to WordDex. You can unplug.")
 
     def test_failures_retry_and_notify_once_until_unplugged(self):
         cases = (

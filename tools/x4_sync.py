@@ -7,29 +7,105 @@ Standard library only.
 """
 
 import json
+import os
 import pathlib
 import sys
+import time
 import urllib.error
 import uuid
+from datetime import datetime
 
 import x4_lookups
 from x4_lookups import escape, request
 
-# --- Lingua hooks -----------------------------------------------------------
-# OPEN QUESTION (spec): which Lingua command/endpoint exports due cards and
-# imports grades, and which deck (Repaso v1 or Mingala v2) goes first.
-# Replace these two stubs once that is decided.
+# --- Lingua hooks (Repaso, lingua v2) ---------------------------------------
+# Cards come from /api/pool (the iPhone app's offline path) and grades go back
+# through /api/sync. A card id carries everything a grade event needs:
+# "<item_id>-<r|p>-<reps>". reps is Lingua's expected_reps guard, so replaying
+# a grade (or grading a card the phone already graded) comes back stale
+# instead of counting twice.
+
+REPASO_URL = os.environ.get("REPASO_URL", "http://127.0.0.1:8379")
+SKILL_CODES = {"recognize": "r", "produce": "p"}
+GRADE_NAMES = {"good": "got_it", "again": "nope"}
+SYNC_BATCH = 500        # lingua_core.api.SYNC_MAX_EVENTS
+MAX_LINE_BYTES = 1000   # firmware ReviewTsv kMaxLineBytes is 1024; longer lines are skipped
+
+
+def card_id(card: dict) -> str:
+    return f"{card['item_id']}-{SKILL_CODES[card['skill']]}-{card['reps']}"
+
+
+def grade_event(line: str, now: float) -> dict | None:
+    """One grades.tsv line → a /api/sync grade event, or None if it is not ours."""
+    parts = line.split("\t")
+    if len(parts) != 3 or parts[2] not in GRADE_NAMES:
+        return None
+    stamp, cid, grade = parts
+    try:
+        item, code, reps = cid.split("-")
+        skill = {v: k for k, v in SKILL_CODES.items()}[code]
+        t = int(stamp) or now   # no RTC on the X4: 0 means "graded before this sync"
+        return {"op": "grade", "item_id": int(item), "skill": skill, "reps": int(reps),
+                "grade": GRADE_NAMES[grade], "at": datetime.fromtimestamp(t).isoformat()}
+    except (ValueError, KeyError, OverflowError, OSError):
+        return None
 
 
 def lingua_import_grades(text: str) -> int:
-    """Hand grades.tsv text (unix_time\\tcard_id\\tagain|good lines) to Lingua.
-    Return the number accepted; raise on any failure."""
-    raise NotImplementedError("Lingua grade import is not wired yet (open question in the design spec)")
+    """Hand grades.tsv text (unix_time\\tcard_id\\tagain|good lines) to Repaso.
+    Return the number accepted; raise on any failure that a retry could fix.
+    Per-event errors and stale grades are final, so they are reported, not raised."""
+    now = time.time()
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    events = [grade_event(ln, now) for ln in lines]
+    bad = [ln for ln, ev in zip(lines, events) if ev is None]
+    events = [ev for ev in events if ev is not None]
+    accepted = stale = errors = 0
+    for at in range(0, len(events), SYNC_BATCH):
+        raw = request(REPASO_URL, "POST", "/api/sync", json_body={"events": events[at:at + SYNC_BATCH]})
+        if raw is None:
+            raise OSError("Repaso has no /api/sync (404)")
+        for res in json.loads(raw)["results"]:
+            if "error" in res:
+                errors += 1
+            elif res.get("stale"):
+                stale += 1
+            else:
+                accepted += 1
+    if bad or stale or errors:
+        print(f"x4 sync: {len(bad)} unreadable grade lines, {stale} stale, {errors} rejected by Repaso",
+              file=sys.stderr)
+    return accepted
+
+
+def _front_back(card: dict) -> tuple[str, str] | None:
+    if card["type"] == "produce":     # gloss (or cloze sentence) → the Spanish
+        return card["gloss"], card["display"]
+    if card["type"] in ("recognize", "listen"):
+        return card["display"], card.get("answer_gloss") or card.get("gloss") or ""
+    return None   # present (new word) and anything else stays on the phone
 
 
 def lingua_due_cards() -> list[dict]:
-    """Return Lingua's due cards in review order: dicts with card_id, front, back, hint."""
-    raise NotImplementedError("Lingua due-card export is not wired yet (open question in the design spec)")
+    """Repaso's reviews due today, in session order: dicts with card_id, front, back, hint.
+    New words are left out on purpose: introducing one needs a "seen" step first."""
+    raw = request(REPASO_URL, "GET", "/api/pool", query={"days": 1})
+    if raw is None:
+        raise OSError("Repaso has no /api/pool (404)")
+    cards = []
+    for c in json.loads(raw)["cards"]:
+        fb = _front_back(c) if c.get("day") == 0 and c.get("skill") in SKILL_CODES else None
+        if fb is None:
+            continue
+        front, back = fb
+        note = (c.get("note") or "").strip()
+        card = {"card_id": card_id(c), "front": front, "back": f"{back} — {note}" if note else back,
+                "hint": c.get("hint") or ""}
+        if len(due_tsv([card])) > MAX_LINE_BYTES:
+            card["back"] = back   # ponytail: drop the example sentence before the firmware drops the card
+        cards.append(card)
+    return cards
 
 
 # ---------------------------------------------------------------------------

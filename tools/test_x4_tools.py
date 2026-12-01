@@ -4,7 +4,9 @@ import email.parser
 import email.policy
 import http.server
 import importlib
+import io
 import json
+from datetime import datetime
 from pathlib import Path
 import struct
 import sys
@@ -370,6 +372,179 @@ class SyncTests(DeviceTest):
         for path in ("/review/due.tsv", "/review/state.bin"):
             self.assertLess(requests.index(("POST", "/delete", path)), upload)
         self.assertNotIn(("POST", "/delete", self.GRADE_PATH), requests)
+
+
+class RepasoHookTests(unittest.TestCase):
+    NOW = 1800000000
+
+    def setUp(self):
+        self.sync = importlib.import_module("x4_sync")
+        request_patch = mock.patch.object(self.sync, "request")
+        self.request = request_patch.start()
+        self.addCleanup(request_patch.stop)
+        time_patch = mock.patch.object(self.sync.time, "time", return_value=self.NOW)
+        self.clock = time_patch.start()
+        self.addCleanup(time_patch.stop)
+        url_patch = mock.patch.object(self.sync, "REPASO_URL", "https://repaso.invalid")
+        url_patch.start()
+        self.addCleanup(url_patch.stop)
+
+    def pool_card(self, **overrides):
+        card = {"item_id": 42, "skill": "recognize", "reps": 3, "day": 0,
+                "type": "recognize", "display": "hola", "gloss": "hello"}
+        card.update(overrides)
+        return card
+
+    def due_cards(self, cards):
+        self.request.return_value = json.dumps({"cards": cards}).encode()
+        return self.sync.lingua_due_cards()
+
+    def test_card_id_encodes_item_skill_and_reps(self):
+        for skill, code in (("recognize", "r"), ("produce", "p")):
+            for item, reps in ((42, 3), (1, 0), (123456, 99)):
+                with self.subTest(skill=skill, item=item, reps=reps):
+                    self.assertEqual(self.sync.card_id(self.pool_card(
+                        item_id=item, skill=skill, reps=reps)), f"{item}-{code}-{reps}")
+        self.request.assert_not_called()
+
+    def test_due_cards_request_and_front_back_mapping(self):
+        cards = self.due_cards([
+            self.pool_card(answer_gloss="greeting", note="an example", hint="saludo"),
+            self.pool_card(item_id=43, skill="produce", type="produce", answer_gloss="ignored"),
+            self.pool_card(item_id=44, type="listen", answer_gloss="greeting"),
+            self.pool_card(item_id=45, answer_gloss=""),
+            self.pool_card(item_id=46, type="listen", answer_gloss=None, hint=None, note=""),
+        ])
+        self.request.assert_called_once_with(
+            "https://repaso.invalid", "GET", "/api/pool", query={"days": 1})
+        self.assertEqual(cards, [
+            {"card_id": "42-r-3", "front": "hola", "back": "greeting — an example", "hint": "saludo"},
+            {"card_id": "43-p-3", "front": "hello", "back": "hola", "hint": ""},
+            {"card_id": "44-r-3", "front": "hola", "back": "greeting", "hint": ""},
+            {"card_id": "45-r-3", "front": "hola", "back": "hello", "hint": ""},
+            {"card_id": "46-r-3", "front": "hola", "back": "hello", "hint": ""},
+        ])
+
+    def test_due_cards_filters_day_skill_and_type_preserving_order(self):
+        rejected = [self.pool_card(**change) for change in (
+            {"day": 1}, {"day": -1}, {"day": None},
+            {"skill": "listen"}, {"skill": "unknown"}, {"skill": None},
+            {"type": "present"}, {"type": "choice"},
+        )]
+        for field in ("day", "skill"):
+            card = self.pool_card()
+            del card[field]
+            rejected.append(card)
+        cards = self.due_cards([self.pool_card(item_id=7)] + rejected + [self.pool_card(item_id=2)])
+        self.assertEqual([card["card_id"] for card in cards], ["7-r-3", "2-r-3"])
+
+    def test_due_cards_note_limit_uses_encoded_bytes_and_includes_hint(self):
+        for prefix in ("", "界" * 20, "x" + "\t\n\\" * 20):
+            for size in (999, 1000, 1001):
+                with self.subTest(prefix=prefix, size=size):
+                    expected = {"card_id": "42-r-3", "front": "hola",
+                                "back": "hello — " + prefix, "hint": "a\thint"}
+                    note = prefix + "x" * (size - len(self.sync.due_tsv([expected])))
+                    expected["back"] = "hello — " + note
+                    self.assertEqual(len(self.sync.due_tsv([expected])), size)
+                    cards = self.due_cards([self.pool_card(note=note, hint="a\thint")])
+                    if size > 1000:
+                        expected["back"] = "hello"
+                    self.assertEqual(cards, [expected])
+
+    def test_due_cards_empty_pool(self):
+        self.assertEqual(self.due_cards([]), [])
+
+    def test_due_cards_404_raises(self):
+        self.request.return_value = None
+        with self.assertRaises(OSError):
+            self.sync.lingua_due_cards()
+
+    def test_grade_event_maps_fields_and_local_timestamp(self):
+        for code, skill in (("r", "recognize"), ("p", "produce")):
+            for word, grade in (("good", "got_it"), ("again", "nope")):
+                for stamp in (1700000000, 0):
+                    with self.subTest(code=code, word=word, stamp=stamp):
+                        self.assertEqual(self.sync.grade_event(f"{stamp}\t42-{code}-3\t{word}", self.NOW),
+                                         {"op": "grade", "item_id": 42, "skill": skill, "reps": 3,
+                                          "grade": grade,
+                                          "at": datetime.fromtimestamp(stamp or self.NOW).isoformat()})
+        self.request.assert_not_called()
+
+    def test_grade_event_rejects_unreadable_lines(self):
+        lines = ("", "0\t42-r-3", "0\t42-r-3\tgood\textra", "0\t42-r-3\teasy",
+                 "0\tes001\tgood", "0\t42-x-3\tgood", "bad\t42-r-3\tgood",
+                 "1.5\t42-r-3\tgood", "0\titem-r-3\tgood", "0\t42-r-reps\tgood",
+                 "0\t42-r-1.5\tgood", "0\t42-r\tgood", "0\t42-r-3-extra\tgood")
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertIsNone(self.sync.grade_event(line, self.NOW))
+        self.request.assert_not_called()
+
+    def test_import_posts_events_skips_bad_lines_and_reports_results(self):
+        self.request.return_value = json.dumps({"results": [
+            {}, {"stale": False}, {"stale": True}, {"error": "rejected"},
+        ]}).encode()
+        text = "\n \t \nunreadable\n0\t42-r-3\tgood\n1700000000\t43-p-0\tagain\n0\t44-r-1\tgood\n0\t45-p-2\tagain\n"
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(self.sync.lingua_import_grades(text), 2)
+        self.clock.assert_called_once_with()
+        self.request.assert_called_once_with("https://repaso.invalid", "POST", "/api/sync", json_body={
+            "events": [
+                {"op": "grade", "item_id": item, "skill": skill, "reps": reps, "grade": grade,
+                 "at": datetime.fromtimestamp(stamp).isoformat()}
+                for item, skill, reps, grade, stamp in (
+                    (42, "recognize", 3, "got_it", self.NOW),
+                    (43, "produce", 0, "nope", 1700000000),
+                    (44, "recognize", 1, "got_it", self.NOW),
+                    (45, "produce", 2, "nope", self.NOW),
+                )
+            ]})
+        for message in ("1 unreadable", "1 stale", "1 rejected"):
+            self.assertIn(message, stderr.getvalue())
+
+    def test_import_batches_at_most_500_events_without_loss(self):
+        for count in (500, 501, 1001):
+            with self.subTest(count=count):
+                self.request.reset_mock()
+                self.request.side_effect = lambda *args, **kwargs: json.dumps({
+                    "results": [{} for event in kwargs["json_body"]["events"]]
+                }).encode()
+                text = "\n".join(f"0\t{item}-r-0\tgood" for item in range(count))
+                with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(self.sync.lingua_import_grades(text), count)
+                self.assertEqual(stderr.getvalue(), "")
+                batches = []
+                for call in self.request.call_args_list:
+                    self.assertEqual(call.args, ("https://repaso.invalid", "POST", "/api/sync"))
+                    batches.append(call.kwargs["json_body"]["events"])
+                self.assertEqual([len(batch) for batch in batches],
+                                 [min(500, count - start) for start in range(0, count, 500)])
+                self.assertEqual([event["item_id"] for batch in batches for event in batch], list(range(count)))
+
+    def test_import_blank_or_unreadable_input_does_not_request(self):
+        for text, diagnostic in (("\n \t \n", ""), ("bad\n\n0\tes001\tgood\n", "2 unreadable")):
+            with self.subTest(text=text):
+                with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(self.sync.lingua_import_grades(text), 0)
+                if diagnostic:
+                    self.assertIn(diagnostic, stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "")
+        self.request.assert_not_called()
+
+    def test_import_404_raises(self):
+        self.request.return_value = None
+        with self.assertRaises(OSError):
+            self.sync.lingua_import_grades("0\t42-r-3\tgood")
+
+    def test_import_request_exceptions_propagate(self):
+        for failure in (OSError("offline"), RuntimeError("request failed")):
+            with self.subTest(failure=failure):
+                self.request.side_effect = failure
+                with self.assertRaises(type(failure)) as caught:
+                    self.sync.lingua_import_grades("0\t42-r-3\tgood")
+                self.assertIs(caught.exception, failure)
 
 
 if __name__ == "__main__":

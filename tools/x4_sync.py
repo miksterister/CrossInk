@@ -14,7 +14,7 @@ import sys
 import time
 import urllib.error
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import x4_lookups
 from x4_lookups import escape, request
@@ -31,7 +31,7 @@ from x4_lookups import escape, request
 REPASO_URL = os.environ.get("REPASO_URL", "http://127.0.0.1:8379")
 SKILL_CODES = {"recognize": "r", "produce": "p"}
 NEW_CODE = "n"
-POOL_DAYS = 4           # /api/pool's maximum: 12 cards a day incl. 3 new, ~45 in all
+HORIZON_DAYS = 14       # dated deck: /api/pool?client=x4 (max 21), 12 cards a day incl. 3 new
 GRADE_NAMES = {"good": "got_it", "again": "nope"}
 SYNC_BATCH = 500        # lingua_core.api.SYNC_MAX_EVENTS
 MAX_LINE_BYTES = 1000   # firmware ReviewTsv kMaxLineBytes is 1024; longer lines are skipped
@@ -97,11 +97,11 @@ def _front_back(card: dict) -> tuple[str, str] | None:
 
 
 def lingua_due_cards() -> list[dict]:
-    """Repaso's offline pool for POOL_DAYS days, in pool order (reviews, most
-    overdue first, then new words): dicts with card_id, front, back, hint.
-    The X4 has no clock, so cards meant for a later day are simply further
-    down the deck; reviewing one early is an early review, which FSRS handles."""
-    raw = request(REPASO_URL, "GET", "/api/pool", query={"days": POOL_DAYS})
+    """Repaso's offline pool for HORIZON_DAYS days as a dated deck: dicts with
+    card_id, front, back, hint, due. `due` is the unix time of local midnight on
+    the card's day (pool `day` 0 = today), so the X4 compares plain numbers and
+    needs no time zones. Sorted by due; Lingua's order is kept within a day."""
+    raw = request(REPASO_URL, "GET", "/api/pool", query={"days": HORIZON_DAYS, "client": "x4"})
     if raw is None:
         raise OSError("Repaso has no /api/pool (404)")
     cards = []
@@ -112,11 +112,18 @@ def lingua_due_cards() -> list[dict]:
         front, back = fb
         note = (c.get("note") or "").strip()
         card = {"card_id": card_id(c), "front": front, "back": f"{back} — {note}" if note else back,
-                "hint": c.get("hint") or ""}
+                "hint": c.get("hint") or "", "due": local_midnight(int(c.get("day") or 0))}
         if len(due_tsv([card])) > MAX_LINE_BYTES:
             card["back"] = back   # ponytail: drop the example sentence before the firmware drops the card
         cards.append(card)
+    cards.sort(key=lambda c: c["due"])   # stable: Lingua's order within a day
     return cards
+
+
+def local_midnight(days_ahead: int) -> int:
+    """Unix time of local midnight `days_ahead` days from today (DST-safe)."""
+    d = date.today() + timedelta(days=days_ahead)
+    return int(time.mktime((d.year, d.month, d.day, 0, 0, 0, 0, 0, -1)))
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +133,8 @@ def due_tsv(cards: list[dict]) -> bytes:
     lines = []
     for c in cards:
         fields = [c["card_id"], c["front"], c["back"], c.get("hint") or ""]
+        if c.get("due"):
+            fields.append(str(int(c["due"])))   # 5th field; firmware before the dated deck ignores it
         lines.append("\t".join(escape(str(f)) for f in fields) + "\n")
     return "".join(lines).encode("utf-8")
 
@@ -152,6 +161,7 @@ def run(base_url: str, data_dir: pathlib.Path) -> tuple[int, int, int]:
     cards = lingua_due_cards()
     request(base_url, "POST", "/delete", form={"path": "/review/due.tsv"})
     request(base_url, "POST", "/delete", form={"path": "/review/state.bin"})
+    request(base_url, "POST", "/delete", form={"path": "/review/again.bin"})
     root = json.loads(request(base_url, "GET", "/api/files", query={"path": "/"}) or b"[]")
     if not any(e.get("name") == "review" and e.get("isDirectory") for e in root):
         request(base_url, "POST", "/mkdir", form={"name": "review", "path": "/"})
@@ -165,6 +175,9 @@ def run(base_url: str, data_dir: pathlib.Path) -> tuple[int, int, int]:
 def run_usb(dev, data_dir: pathlib.Path = x4_lookups.DEFAULT_DATA_DIR) -> tuple[int, int]:
     """Same order as run(), over USB serial (dev: x4_usb.X4Usb). No lookups:
     /.crosspoint is a protected path over USB, so those stay on the Wi-Fi sync."""
+    clock = dev.set_clock(int(time.time()))   # first: grades written from now on carry real times
+    if clock != "OK":
+        print(f"x4 sync (usb): clock not set ({clock}); the X4 shows the whole deck until it is", file=sys.stderr)
     grades_imported = 0
     grades = dev.read("/review/grades.tsv")
     if grades is not None:
@@ -177,6 +190,7 @@ def run_usb(dev, data_dir: pathlib.Path = x4_lookups.DEFAULT_DATA_DIR) -> tuple[
     cards = lingua_due_cards()
     dev.remove("/review/due.tsv")
     dev.remove("/review/state.bin")
+    dev.remove("/review/again.bin")
     if cards:   # no cards = no due.tsv, which Review shows as "no deck"
         dev.mkdir("/review")
         dev.write("/review/due.tsv", due_tsv(cards))

@@ -1,6 +1,7 @@
 """USB contracts using only stdlib fakes; run: python3 tools/test_x4_usb.py."""
 
 import itertools
+import io
 import struct
 import sys
 import tempfile
@@ -109,6 +110,15 @@ class UsbTests(OfflineTest):
         with self.assertRaises(x4_usb.UsbError):
             x4_usb.X4Usb(ser=ser).read("/file")
 
+    def test_set_clock_decimal_frame_returns_ok_and_errors_ignoring_logs(self):
+        for epoch in (0, 1800000000, 2147483648):
+            for reply in ("OK", "ERR:clock_rejected", "ERR:unknown_cmd", "ERR:not_on_home"):
+                with self.subTest(epoch=epoch, reply=reply):
+                    ser = FakeSerial(LOG + b"another log line\n" + LOG + reply.encode() + b"\n")
+                    self.assertEqual(x4_usb.X4Usb(ser=ser).set_clock(epoch), reply)
+                    self.assertEqual(ser.writes, [frame(b"C", str(epoch))])
+                    self.assertEqual(ser.incoming, b"")
+
     def test_remove_success_and_errors(self):
         for reply in (b"OK", b"ERR:not_found", b"ERR:not_on_home", b"ERR:remove"):
             with self.subTest(reply=reply):
@@ -206,7 +216,10 @@ class SyncTests(OfflineTest):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.data_dir = Path(temp.name)
-        self.dev = mock.Mock(spec=["read", "remove", "mkdir", "write"])
+        self.dev = mock.Mock(spec=["set_clock", "read", "remove", "mkdir", "write"])
+        self.dev.set_clock.return_value = "OK"
+        self.now = 1800000000.75
+        self.enterContext(mock.patch("x4_sync.time.time", return_value=self.now))
         self.importer = self.enterContext(mock.patch("x4_sync.lingua_import_grades"))
         self.due = self.enterContext(mock.patch("x4_sync.lingua_due_cards", return_value=[]))
 
@@ -224,19 +237,46 @@ class SyncTests(OfflineTest):
                     self.assertEqual(len(backups), 1)
                     self.assertEqual(backups[0].read_bytes(), grades)
                     self.assertEqual(text, grades.decode("utf-8"))
-                    self.assertEqual(self.dev.mock_calls, [mock.call.read("/review/grades.tsv")])
+                    self.assertEqual(self.dev.mock_calls, [mock.call.set_clock(int(self.now)), mock.call.read("/review/grades.tsv")])
                     return 7
 
                 self.importer.side_effect = import_grades
                 self.assertEqual(x4_sync.run_usb(self.dev, data_dir), (7, 1))
                 self.assertEqual(self.dev.mock_calls, [
+                    mock.call.set_clock(int(self.now)),
                     mock.call.read("/review/grades.tsv"),
                     mock.call.remove("/review/grades.tsv"),
                     mock.call.remove("/review/due.tsv"),
                     mock.call.remove("/review/state.bin"),
+                    mock.call.remove("/review/again.bin"),
                     mock.call.mkdir("/review"),
                     mock.call.write("/review/due.tsv", x4_sync.due_tsv(cards)),
                 ])
+
+    def test_clock_warning_for_every_non_ok_reply_continues_sync(self):
+        cards = [{"card_id": "1-r-0", "front": "hola", "back": "hello", "due": 1800000000}]
+        self.dev.read.return_value = None
+        self.due.return_value = cards
+        for reply in ("OK", "ERR:clock_rejected", "ERR:unknown_cmd", "READY", "", None):
+            with self.subTest(reply=reply):
+                self.dev.reset_mock()
+                self.dev.set_clock.return_value = reply
+                with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(x4_sync.run_usb(self.dev, self.data_dir), (0, 1))
+                self.assertEqual(self.dev.mock_calls, [
+                    mock.call.set_clock(int(self.now)),
+                    mock.call.read("/review/grades.tsv"),
+                    mock.call.remove("/review/due.tsv"),
+                    mock.call.remove("/review/state.bin"),
+                    mock.call.remove("/review/again.bin"),
+                    mock.call.mkdir("/review"),
+                    mock.call.write("/review/due.tsv", x4_sync.due_tsv(cards)),
+                ])
+                if reply == "OK":
+                    self.assertEqual(stderr.getvalue(), "")
+                else:
+                    self.assertTrue(stderr.getvalue().strip())
+                    self.assertIn("clock", stderr.getvalue().lower())
 
     def test_import_failure_preserves_device_and_backup(self):
         grades = b"0\t1-r-0\tagain\n"
@@ -247,7 +287,7 @@ class SyncTests(OfflineTest):
             x4_sync.run_usb(self.dev, self.data_dir)
         self.assertIs(raised.exception, failure)
         self.importer.assert_called_once_with(grades.decode())
-        self.assertEqual(self.dev.mock_calls, [mock.call.read("/review/grades.tsv")])
+        self.assertEqual(self.dev.mock_calls, [mock.call.set_clock(int(self.now)), mock.call.read("/review/grades.tsv")])
         self.due.assert_not_called()
         backups = list(self.data_dir.glob("grades-*.tsv"))
         self.assertEqual(len(backups), 1)
@@ -260,9 +300,11 @@ class SyncTests(OfflineTest):
         self.due.assert_called_once_with()
         self.assertEqual(list(self.data_dir.iterdir()), [])
         self.assertEqual(self.dev.mock_calls, [
+            mock.call.set_clock(int(self.now)),
             mock.call.read("/review/grades.tsv"),
             mock.call.remove("/review/due.tsv"),
             mock.call.remove("/review/state.bin"),
+            mock.call.remove("/review/again.bin"),
         ])
 
 

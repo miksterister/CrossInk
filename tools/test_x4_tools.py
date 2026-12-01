@@ -6,11 +6,13 @@ import http.server
 import importlib
 import io
 import json
-from datetime import datetime
+import os
+from datetime import date, datetime
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -341,6 +343,7 @@ class SyncTests(DeviceTest):
     def test_upload_contract_state_reset_order_and_lookup_integration(self):
         self.device.files["/review/due.tsv"] = b"stale"
         self.device.files["/review/state.bin"] = b"stale state"
+        self.device.files["/review/again.bin"] = b"stale again"
         self.device.book("epub_9", "lookup|D\n", "Book")
         cards = [{"card_id": "abc", "front": "a\tb\nc\\d 世界", "back": "答\n\t\\", "hint": "h\t\n\\"},
                  {"card_id": "Z_9-", "front": "plain", "back": "back", "hint": ""}]
@@ -363,6 +366,7 @@ class SyncTests(DeviceTest):
         self.assertEqual(self.device.uploads, [("/review", "due.tsv", expected)])
         self.assertEqual(self.device.files["/review/due.tsv"], expected)
         self.assertNotIn("/review/state.bin", self.device.files)
+        self.assertNotIn("/review/again.bin", self.device.files)
         self.assertNotIn(self.GRADE_PATH, self.device.files)
         self.assertEqual(self.rows(), b"lookup\tD\tBook\tepub_9\n")
         requests = self.device.requests
@@ -370,10 +374,12 @@ class SyncTests(DeviceTest):
         grade_delete = requests.index(("POST", "/delete", self.GRADE_PATH))
         upload = requests.index(("POST", "/upload", "/review"))
         self.assertLess(download, grade_delete)
-        for path in ("/review/due.tsv", "/review/state.bin"):
+        for path in ("/review/due.tsv", "/review/state.bin", "/review/again.bin"):
             deletion = requests.index(("POST", "/delete", path))
             self.assertLess(grade_delete, deletion)
             self.assertLess(deletion, upload)
+        state_delete = requests.index(("POST", "/delete", "/review/state.bin"))
+        self.assertEqual(requests[state_delete + 1], ("POST", "/delete", "/review/again.bin"))
         self.assertLess(upload, requests.index(("GET", "/api/files", "/.crosspoint")))
         self.assertNotIn(("POST", "/mkdir", "/"), requests)
 
@@ -393,9 +399,43 @@ class SyncTests(DeviceTest):
         upload = requests.index(("POST", "/upload", "/review"))
         self.assertLess(listing, mkdir)
         self.assertLess(mkdir, upload)
-        for path in ("/review/due.tsv", "/review/state.bin"):
+        for path in ("/review/due.tsv", "/review/state.bin", "/review/again.bin"):
             self.assertLess(requests.index(("POST", "/delete", path)), upload)
         self.assertNotIn(("POST", "/delete", self.GRADE_PATH), requests)
+
+
+class LocalMidnightTests(unittest.TestCase):
+    def test_today_brackets_current_time_and_returns_int(self):
+        sync = importlib.import_module("x4_sync")
+        now = time.time()
+        today, tomorrow = sync.local_midnight(0), sync.local_midnight(1)
+        self.assertIs(type(today), int)
+        self.assertIs(type(tomorrow), int)
+        self.assertLessEqual(today, now)
+        self.assertLess(now, tomorrow)
+        self.assertIn(tomorrow - today, (82800, 86400, 90000))
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires stdlib time.tzset")
+    def test_mktime_local_midnights_across_dst(self):
+        sync = importlib.import_module("x4_sync")
+        self.addCleanup(time.tzset)
+        with mock.patch.dict(os.environ, {"TZ": "EST5EDT,M3.2.0/2,M11.1.0/2"}):
+            time.tzset()
+            for today, seconds in ((date(2026, 3, 8), 82800),
+                                   (date(2026, 6, 15), 86400),
+                                   (date(2026, 11, 1), 90000)):
+                with self.subTest(today=today), mock.patch.object(sync, "date", wraps=date) as dates:
+                    dates.today.return_value = today
+                    stamps = [sync.local_midnight(n) for n in (-1, 0, 1, 2)]
+                    for stamp in stamps:
+                        self.assertIs(type(stamp), int)
+                        self.assertEqual(time.localtime(stamp)[3:6], (0, 0, 0))
+                    self.assertEqual(stamps[2] - stamps[1], seconds)
+                    for first, second in zip(stamps, stamps[1:]):
+                        self.assertIn(second - first, (82800, 86400, 90000))
+                    expected = time.mktime((today.year, today.month, today.day, 0, 0, 0, 0, 0, -1))
+                    self.assertEqual(stamps[1], int(expected))
+        time.tzset()
 
 
 class RepasoHookTests(unittest.TestCase):
@@ -408,10 +448,15 @@ class RepasoHookTests(unittest.TestCase):
         self.addCleanup(request_patch.stop)
         time_patch = mock.patch.object(self.sync.time, "time", return_value=self.NOW)
         self.clock = time_patch.start()
+        fixed_date = self.enterContext(mock.patch.object(self.sync, "date", wraps=date))
+        fixed_date.today.return_value = date(2026, 6, 15)
         self.addCleanup(time_patch.stop)
         url_patch = mock.patch.object(self.sync, "REPASO_URL", "https://repaso.invalid")
         url_patch.start()
         self.addCleanup(url_patch.stop)
+
+    def midnight(self, day=0):
+        return int(time.mktime((2026, 6, 15 + day, 0, 0, 0, 0, 0, -1)))
 
     def pool_card(self, **overrides):
         card = {"item_id": 42, "skill": "recognize", "reps": 3, "day": 0,
@@ -440,17 +485,17 @@ class RepasoHookTests(unittest.TestCase):
             self.pool_card(item_id=46, type="listen", answer_gloss=None, hint=None, note=""),
         ])
         self.request.assert_called_once_with(
-            "https://repaso.invalid", "GET", "/api/pool", query={"days": 4})
-        self.assertEqual(self.sync.POOL_DAYS, 4)
+            "https://repaso.invalid", "GET", "/api/pool", query={"days": 14, "client": "x4"})
+        self.assertEqual(self.sync.HORIZON_DAYS, 14)
         self.assertEqual(cards, [
-            {"card_id": "42-r-3", "front": "hola", "back": "greeting — an example", "hint": "saludo"},
-            {"card_id": "43-p-3", "front": "hello", "back": "hola", "hint": ""},
-            {"card_id": "44-r-3", "front": "hola", "back": "greeting", "hint": ""},
-            {"card_id": "45-r-3", "front": "hola", "back": "hello", "hint": ""},
-            {"card_id": "46-r-3", "front": "hola", "back": "hello", "hint": ""},
+            {"card_id": "42-r-3", "front": "hola", "back": "greeting — an example", "hint": "saludo", "due": self.midnight()},
+            {"card_id": "43-p-3", "front": "hello", "back": "hola", "hint": "", "due": self.midnight()},
+            {"card_id": "44-r-3", "front": "hola", "back": "greeting", "hint": "", "due": self.midnight()},
+            {"card_id": "45-r-3", "front": "hola", "back": "hello", "hint": "", "due": self.midnight()},
+            {"card_id": "46-r-3", "front": "hola", "back": "hello", "hint": "", "due": self.midnight()},
         ])
 
-    def test_due_cards_filters_skill_and_type_preserving_all_days_in_pool_order(self):
+    def test_due_cards_filters_and_sorts_by_due_stably_within_each_day(self):
         rejected = [self.pool_card(**change) for change in (
             {"skill": "listen"}, {"skill": "unknown"}, {"skill": None},
             {"type": "choice"}, {"type": "unknown"},
@@ -462,12 +507,14 @@ class RepasoHookTests(unittest.TestCase):
             del card["skill"]
             rejected.append(card)
         kept = [self.pool_card(item_id=item, day=day)
-                for item, day in ((7, 3), (2, 0), (9, 1), (1, -1), (8, None))]
+                for item, day in ((7, 3), (2, 0), (9, 1), (1, -1), (8, None), (6, 1))]
         missing_day = self.pool_card(item_id=5)
         del missing_day["day"]
         cards = self.due_cards(kept[:2] + rejected + kept[2:] + [missing_day])
         self.assertEqual([card["card_id"] for card in cards],
-                         [f"{item}-r-3" for item in (7, 2, 9, 1, 8, 5)])
+                         [f"{item}-r-3" for item in (1, 2, 8, 5, 9, 6, 7)])
+        self.assertEqual([card["due"] for card in cards],
+                         [self.midnight(day) for day in (-1, 0, 0, 0, 1, 1, 3)])
 
     def test_present_cards_ignore_skill_and_reps_and_map_front_back(self):
         for skill in ("recognize", "produce", "unknown", None):
@@ -478,10 +525,11 @@ class RepasoHookTests(unittest.TestCase):
                     self.assertEqual(self.sync.card_id(card), "42-n-0")
                     self.assertEqual(self.due_cards([card]), [
                         {"card_id": "42-n-0", "front": "hola",
-                         "back": (answer or "hello") + " — an example", "hint": "saludo"}])
+                         "back": (answer or "hello") + " — an example", "hint": "saludo",
+                         "due": self.midnight(3)}])
         card = {"item_id": 43, "type": "present", "display": "adiós", "gloss": "goodbye"}
         self.assertEqual(self.due_cards([card]), [
-            {"card_id": "43-n-0", "front": "adiós", "back": "goodbye", "hint": ""}])
+            {"card_id": "43-n-0", "front": "adiós", "back": "goodbye", "hint": "", "due": self.midnight()}])
 
     def test_due_cards_note_limit_uses_encoded_bytes_and_includes_hint(self):
         for card_type, prefix in ((card_type, prefix)
@@ -490,7 +538,7 @@ class RepasoHookTests(unittest.TestCase):
             for size in (999, 1000, 1001):
                 with self.subTest(card_type=card_type, prefix=prefix, size=size):
                     expected = {"card_id": "42-n-0" if card_type == "present" else "42-r-3", "front": "hola",
-                                "back": "hello — " + prefix, "hint": "a\thint"}
+                                "back": "hello — " + prefix, "hint": "a\thint", "due": self.midnight()}
                     note = prefix + "x" * (size - len(self.sync.due_tsv([expected])))
                     expected["back"] = "hello — " + note
                     self.assertEqual(len(self.sync.due_tsv([expected])), size)
@@ -498,6 +546,18 @@ class RepasoHookTests(unittest.TestCase):
                     if size > 1000:
                         expected["back"] = "hello"
                     self.assertEqual(cards, [expected])
+
+    def test_due_tsv_optional_fifth_field_and_escaping(self):
+        base = {"card_id": "42-r-3", "front": "a\tb", "back": "c\nd", "hint": "h\\i"}
+        for due in (None, 0, False, "", 1800000000):
+            with self.subTest(due=due):
+                card = dict(base, due=due)
+                expected = "42-r-3\ta\\tb\tc\\nd\th\\\\i"
+                if due:
+                    expected += "\t" + str(due)
+                self.assertEqual(self.sync.due_tsv([card]), (expected + "\n").encode())
+        self.assertEqual(self.sync.due_tsv([base]), b"42-r-3\ta\\tb\tc\\nd\th\\\\i\n")
+        self.assertEqual(self.sync.due_tsv([]), b"")
 
     def test_due_cards_empty_pool(self):
         self.assertEqual(self.due_cards([]), [])

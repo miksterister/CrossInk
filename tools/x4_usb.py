@@ -98,6 +98,13 @@ class X4Usb:
         if r != "OK":
             raise UsbError(f"mkdir {path}: {r}")
 
+    def set_clock(self, epoch: int) -> str:
+        """Hand the X4 the Mac's time ('C', epoch as decimal text). Returns the
+        reply: "OK", "ERR:clock_rejected" (its clock is already ahead) or
+        "ERR:unknown_cmd" (firmware without the dated deck). Never raises on ERR."""
+        self._cmd(b"C", str(int(epoch)))
+        return self._reply()
+
     def write(self, path: str, data: bytes):
         self._cmd(b"W", path, struct.pack("<I", len(data)))
         r = self._reply()

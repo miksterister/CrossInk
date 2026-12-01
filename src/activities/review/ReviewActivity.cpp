@@ -119,6 +119,7 @@ void ReviewActivity::openDeck() {
 
   uint32_t offset = readSavedOffset();
   if (offset > dueSize) offset = 0;  // a different deck: start over
+  totalLines = countLinesFrom(dueFile, 0, dueSize);
   linesLeft = countLinesFrom(dueFile, offset, dueSize);
   if (!dueFile.seek(offset)) return fail("seek failed in due.tsv");
   reader = ReviewTsv::LineReader(&ReviewActivity::readDueByte, this, offset);
@@ -159,6 +160,8 @@ bool ReviewActivity::grade(bool good) {
   ++reviewed;
   if (linesLeft) --linesLeft;
   loadNext();
+  // a full round behind us and cards still ahead: pause on the round screen
+  if (state == State::Front && (totalLines - linesLeft) % ROUND_SIZE == 0) state = State::RoundDone;
   return true;
 }
 
@@ -192,6 +195,22 @@ void ReviewActivity::loop() {
     return;
   }
 
+  if (state == State::RoundDone) {
+    if (mappedInput.wasPressed(Button::Back)) {
+      finishAfterBackPress();  // the next round starts here next time
+      return;
+    }
+    if (mappedInput.wasReleased(Button::Confirm) || mappedInput.wasReleased(Button::Right) ||
+        mappedInput.wasReleased(Button::PageForward)) {
+      {
+        RenderLock lock(*this);
+        state = State::Front;
+      }
+      requestUpdate();
+    }
+    return;
+  }
+
   // Done or error: any button exits.
   if (mappedInput.wasPressed(Button::Back)) {
     finishAfterBackPress();
@@ -211,7 +230,9 @@ void ReviewActivity::render(RenderLock&&) {
   const int pageHeight = renderer.getScreenHeight();
   const int textWidth = pageWidth - metrics.contentSidePadding * 2;
   const int bottom = pageHeight - metrics.buttonHintsHeight - metrics.verticalSpacing;
-  char buf[48];
+  char buf[64];
+  const uint32_t done = totalLines - std::min(linesLeft, totalLines);
+  const auto rounds = static_cast<unsigned long>((totalLines + ROUND_SIZE - 1) / ROUND_SIZE);
 
   renderer.clearScreen();
 
@@ -232,8 +253,9 @@ void ReviewActivity::render(RenderLock&&) {
       drawWrapped(renderer, UI_10_FONT_ID, y + metrics.verticalSpacing * 2, card.back, textWidth, BACK_MAX_LINES);
     }
 
-    snprintf(buf, sizeof(buf), tr(STR_REVIEW_LEFT_FORMAT),
-             static_cast<unsigned long>(std::max<uint32_t>(linesLeft, 1)));
+    const uint32_t leftInRound = std::min(ROUND_SIZE - done % ROUND_SIZE, std::max<uint32_t>(linesLeft, 1));
+    snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_LEFT_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE + 1),
+             rounds, static_cast<unsigned long>(leftInRound));
     renderer.drawCenteredText(SMALL_FONT_ID, bottom - renderer.getLineHeight(SMALL_FONT_ID), buf);
 
     const auto labels = state == State::Front ? mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)),
@@ -243,6 +265,18 @@ void ReviewActivity::render(RenderLock&&) {
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else {
     const int mid = bottom / 2;
+    if (state == State::RoundDone) {
+      snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_DONE_FORMAT), static_cast<unsigned long>(done / ROUND_SIZE),
+               rounds);
+      renderer.drawCenteredText(UI_12_FONT_ID, mid - 20, buf, true, EpdFontFamily::BOLD);
+      snprintf(buf, sizeof(buf), tr(STR_REVIEW_ROUND_NEXT_FORMAT), static_cast<unsigned long>(linesLeft));
+      renderer.drawCenteredText(UI_10_FONT_ID, mid + 15, buf);
+      const auto labels =
+          mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_REVIEW_NEXT_ROUND), "", "");
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+      renderer.displayBuffer();
+      return;
+    }
     if (state == State::Done) {
       snprintf(buf, sizeof(buf), tr(STR_REVIEW_DONE_FORMAT), static_cast<unsigned long>(reviewed));
       renderer.drawCenteredText(UI_12_FONT_ID, mid, buf, true, EpdFontFamily::BOLD);

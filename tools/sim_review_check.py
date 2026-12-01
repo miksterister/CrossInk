@@ -99,6 +99,26 @@ def main() -> int:
             times[name] = line
         print("ok  open log:\n   ", times["small"].strip(), "\n   ", times["big"].strip())
 
+        # 5. Rounds of 12: the round screen after card 12; leaving there and coming
+        #    back starts round 2 on card 13; "Next round" does the same in one go.
+        deck14 = "".join(f"c{i}\tfront {i}\tback {i}\n" for i in range(1, 15))
+        round1 = ["CONFIRM", "RIGHT"] * 12
+        n = len(open_keys)
+        fs = new_fs(tmp, "round-leave", deck14)
+        run_sim(fs, open_keys + round1 + ["BACK"],
+                {4000 + (n + 24) * STEP - 200: str(shots_dir / "round-done.bmp")} if shots_dir else None)
+        ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert ids == [f"c{i}" for i in range(1, 13)], ids
+        run_sim(fs, open_keys + ["CONFIRM", "RIGHT"],
+                {4000 + n * STEP - 200: str(shots_dir / "round-2.bmp")} if shots_dir else None)
+        ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert ids[-1] == "c13" and len(ids) == 13, ids
+        fs = new_fs(tmp, "round-next", deck14)
+        run_sim(fs, open_keys + round1 + ["CONFIRM", "CONFIRM", "RIGHT"])
+        ids = [g.split("\t")[1] for g in (fs / "review" / "grades.tsv").read_text().splitlines()]
+        assert ids == [f"c{i}" for i in range(1, 14)], ids
+        print("ok  rounds of 12: pause after c12, leave + return and Next round both continue at c13")
+
         # 4. No deck at all: Review entry hidden, Home still works.
         fs = tmp / "nodeck" / "fs_"
         fs.mkdir(parents=True)
